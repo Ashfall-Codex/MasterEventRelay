@@ -1,0 +1,15 @@
+MasterEvent Relay
+Copyright (c) 2026 Ashfall Codex (Keda) - https://ashfall-codex.dev
+
+Licensing history of this repository:
+
+1. Up to the commit that introduced this NOTICE file: GNU General Public
+   License v3. Full text: https://github.com/Ashfall-Codex/MasterEventRelay/blob/6ea4175e2d6db5e5dd4dd84096a47ca7dcc1a1de/LICENSE
+   Copies obtained under that license keep it. This change does not apply
+   retroactively.
+
+2. Starting with the commit that introduced this NOTICE file: PolyForm
+   Noncommercial License 1.0.0. See LICENSE.
+
+Third-party Rust crates used by this project are governed by their own
+licenses.

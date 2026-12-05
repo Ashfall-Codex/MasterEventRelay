@@ -19,7 +19,7 @@
 <p align="center">
 <a href="https://github.com/Ashfall-Codex/MasterEventRelay/actions/workflows/ci.yml"><img src="https://github.com/Ashfall-Codex/MasterEventRelay/actions/workflows/ci.yml/badge.svg" alt="Contrôle des branches" /></a>
 <a href="https://github.com/Ashfall-Codex/MasterEventRelay/actions/workflows/prod.yml"><img src="https://github.com/Ashfall-Codex/MasterEventRelay/actions/workflows/prod.yml/badge.svg" alt="Déploiement" /></a>
-<a href="https://github.com/Ashfall-Codex/MasterEventRelay/blob/main/LICENSE"><img src="https://img.shields.io/badge/Licence-GPL--v3-blue.svg" alt="Licence : GPL-v3" /></a>
+<a href="https://github.com/Ashfall-Codex/MasterEventRelay/blob/main/LICENSE"><img src="https://img.shields.io/badge/Licence-PolyForm_Noncommercial-blue.svg" alt="Licence : PolyForm Noncommercial 1.0.0" /></a>
 <a href="https://github.com/Ashfall-Codex/MasterEventRelay/blob/main/AI-DECLARATION.md"><img src="https://img.shields.io/badge/ai_declaration-assist-fef9c3" alt="AI-DECLARATION : assist" /></a>
 </p>
 
@@ -113,4 +113,6 @@ et une pull request, où tourne la CI ; la fusion dans `main` les met en ligne.
 
 ## Licence
 
-[GPL-3.0](LICENSE), comme le plugin.
+MasterEvent Relay est sous licence **PolyForm Noncommercial 1.0.0** (voir `LICENSE`). Vous pouvez utiliser, étudier et modifier le code à des fins non commerciales, à condition de conserver les lignes `Required Notice`. Tout usage commercial est interdit, y compris un accès au relais payant ou réservé aux donateurs. Détails dans [LICENSING-FAQ.md](LICENSING-FAQ.md).
+
+Historique : le code publié avant ce changement reste disponible sous [GPL v3](https://github.com/Ashfall-Codex/MasterEventRelay/blob/6ea4175e2d6db5e5dd4dd84096a47ca7dcc1a1de/LICENSE). Voir `NOTICE`.
