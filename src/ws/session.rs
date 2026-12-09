@@ -139,7 +139,7 @@ fn dispatch_message(
         // Messages nécessitant le statut leader ou promu
         "update" | "clear" | "playerUpdate" | "templateShare" | "turnUpdate" | "turnClear"
         | "weatherUpdate" | "timeUpdate" | "allianceKick" | "allianceInvite"
-        | "allianceDisband" | "gmAnnouncement" | "rollRequest" => {
+        | "allianceDisband" | "gmAnnouncement" | "rollRequest" | "rollCancel" | "rollReveal" => {
             relay_to_current_room(ctx, current_room, raw_value, msg_type, true);
         }
 
@@ -147,7 +147,8 @@ fn dispatch_message(
         // `turnEndSelf` est une *demande* : le joueur signale qu'il a fini son tour,
         // et seul le MJ décide de l'appliquer. L'état des tours reste donc modifiable
         // par le seul `turnUpdate`, réservé au leader.
-        "requestUpdate" | "roll" | "statRoll" | "playerStatUpdate" | "turnEndSelf" => {
+        // `rollDecline` : le joueur passe le jet que le MJ lui demandait, lequel lève son attente.
+        "requestUpdate" | "roll" | "statRoll" | "playerStatUpdate" | "turnEndSelf" | "rollDecline" => {
             relay_to_current_room(ctx, current_room, raw_value, msg_type, false);
         }
 
