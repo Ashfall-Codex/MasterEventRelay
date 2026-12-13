@@ -10,7 +10,7 @@ const VALUE_LIMIT: i64 = 1_000_000;
 const DEFAULT_COUNTER_MAX: i64 = 100;
 const DEFAULT_COLOR: [(&str, f64); 3] = [("ColorR", 0.8), ("ColorG", 0.5), ("ColorB", 0.2)];
 const MAX_ABILITIES: usize = 50;
-const ABILITY_FIELDS: [(&str, usize); 3] = [("Name", 64), ("Effect", 200), ("Uses", 40)];
+const ABILITY_FIELDS: [(&str, usize); 3] = [("Name", 64), ("Effect", 2000), ("Uses", 40)];
 const MAX_ORIGIN_LENGTH: usize = 64;
 
 // Pas encore d'inventaire : le bonus d'équipement vaut 0, le plafond est déjà appliqué.
@@ -1188,6 +1188,14 @@ mod tests {
         assert_eq!(block["Attributes"]["disparu1"], 2);
         assert_eq!(block["Abilities"].as_array().unwrap().len(), 1);
         assert_eq!(block["Abilities"][0]["Effect"], "");
+
+        let effect = format!("Condition : 16+ naturel.\n\n- {}", "é".repeat(2100));
+        let mut sheet = eloise();
+        sheet["Ashfall"]["Abilities"][0]["Effect"] = json!(effect);
+        normalize_sheet(&mut sheet).unwrap();
+        let kept = sheet["Ashfall"]["Abilities"][0]["Effect"].as_str().unwrap();
+        assert_eq!(kept.chars().count(), 2000);
+        assert!(kept.starts_with("Condition : 16+ naturel.\n\n- é"));
 
         for bad in [json!(-1), json!(1.5), json!("3"), json!(VALUE_LIMIT + 1)] {
             let mut sheet = eloise();
