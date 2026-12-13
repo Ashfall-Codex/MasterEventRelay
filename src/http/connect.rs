@@ -11,7 +11,7 @@ use crate::accounts::{self, RenameOutcome, UpsertOutcome};
 use crate::http::cloud::{document_json, document_summary_json, validate_document};
 use crate::http::{internal, with_db};
 use crate::state::AppState;
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     let expected = &state.config.connect_incoming_token;
     if expected.is_empty() {
         // Sans secret configuré, la façade reste fermée plutôt que ouverte à tous.

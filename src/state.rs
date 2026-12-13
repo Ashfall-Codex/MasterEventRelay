@@ -115,6 +115,8 @@ pub struct AppState {
     pub connect_rate_limiter: RateLimiter,
     // Rate limiter sur les transferts de fichiers par IP (3000/h).
     pub files_rate_limiter: RateLimiter,
+    // Rate limiter sur les codes d'invitation de campagne essayés, par compte Ashfall (20/h).
+    pub campaign_join_rate_limiter: RateLimiter,
     // Client sortant vers Ashfall Connect.
     pub connect: Arc<ConnectClient>,
     // Notifié au shutdown pour permettre aux sessions WS de se fermer proprement.
@@ -170,6 +172,11 @@ impl AppState {
             account_rate_limiter: RateLimiter::new("account_register", 10, Duration::from_secs(3600)),
             connect_rate_limiter: RateLimiter::new("connect_link", 10, Duration::from_secs(3600)),
             files_rate_limiter: RateLimiter::new("files", 3000, Duration::from_secs(3600)),
+            campaign_join_rate_limiter: RateLimiter::new(
+                "campaign_join",
+                20,
+                Duration::from_secs(3600),
+            ),
             connect,
             shutdown_notify: Arc::new(Notify::new()),
         }

@@ -19,7 +19,7 @@ const MAX_NAME_LENGTH: usize = 128;
 const MAX_ALIAS_LENGTH: usize = 64;
 
 /// Le plugin s'authentifie avec son LeaderToken ; on n'en manipule que le SHA-256 exactement comme pour la propriété des templates partagés.
-fn extract_token_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
+pub(crate) fn extract_token_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
     headers
         .get(LEADER_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -32,7 +32,7 @@ fn extract_token_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
         })
 }
 
-fn unauthorized() -> (StatusCode, Json<Value>) {
+pub(crate) fn unauthorized() -> (StatusCode, Json<Value>) {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": "Missing or invalid X-Leader-Token header" })),

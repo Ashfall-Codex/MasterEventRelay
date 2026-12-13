@@ -1,3 +1,4 @@
+pub mod campaigns;
 pub mod cloud;
 pub mod connect;
 pub mod files;
@@ -48,5 +49,6 @@ pub fn router(max_file_bytes: u64) -> Router<AppState> {
         .merge(templates::router())
         .merge(cloud::router())
         .merge(connect::router())
+        .merge(campaigns::router())
         .merge(files::router(max_file_bytes))
 }

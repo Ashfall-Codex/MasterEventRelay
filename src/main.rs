@@ -1,4 +1,5 @@
 mod accounts;
+mod campaigns;
 mod config;
 mod connect_client;
 mod db;
@@ -109,6 +110,7 @@ fn spawn_maintenance_tasks(state: &AppState, config: &Config) {
                 state.room_create_rate_limiter.cleanup();
                 state.account_rate_limiter.cleanup();
                 state.connect_rate_limiter.cleanup();
+                state.campaign_join_rate_limiter.cleanup();
             }
         });
     }
@@ -128,6 +130,8 @@ async fn main() {
         .expect("Impossible d'ouvrir la base SQLite");
     db::init_db(&conn).expect("Impossible d'initialiser le schéma SQLite");
     accounts::init_schema(&conn).expect("Impossible d'initialiser le schéma des comptes");
+    campaigns::store::init_schema(&conn)
+        .expect("Impossible d'initialiser le schéma des campagnes");
 
     std::fs::create_dir_all(&config.files_dir)
         .expect("Impossible de créer le répertoire des fichiers");

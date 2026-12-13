@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 
+use crate::campaigns::access::account_id;
 use crate::config::Config;
 
 const SERVICE_NAME: &str = "master-event";
@@ -136,6 +137,48 @@ impl ConnectClient {
         }
 
         res.json::<Value>().await.map_err(|_| ConnectError::Unreachable)
+    }
+
+    /// Compte Ashfall auquel cet identifier est lié, `None` s'il ne l'est à aucun.
+    /// Connect répond 200 dans les deux cas : toute autre réponse est une panne, et
+    /// l'appelant garde alors ce qu'il savait.
+    pub async fn get_linked_account(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<String>, ConnectError> {
+        if !self.is_configured() {
+            return Err(ConnectError::NotConfigured);
+        }
+
+        let res = self
+            .http
+            .get(format!(
+                "{}/api/v1/links/{}/{}/account",
+                self.base_url,
+                SERVICE_NAME,
+                urlencode(identifier)
+            ))
+            .bearer_auth(&self.service_token)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!("Connect injoignable (linked account) : {}", e);
+                ConnectError::Unreachable
+            })?;
+
+        if res.status() != reqwest::StatusCode::OK {
+            return Err(ConnectError::Unreachable);
+        }
+
+        let body = res
+            .json::<Value>()
+            .await
+            .map_err(|_| ConnectError::Unreachable)?;
+        match body.get("accountId") {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(raw)) => account_id(raw).map(Some).ok_or(ConnectError::Unreachable),
+            _ => Err(ConnectError::Unreachable),
+        }
     }
 }
 

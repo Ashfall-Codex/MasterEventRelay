@@ -1,0 +1,1156 @@
+use std::collections::{HashMap, HashSet};
+
+use rand::Rng;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+const RULES_VERSION: i64 = 1;
+const HEX_CHARS: &[u8] = b"0123456789abcdef";
+const VALUE_LIMIT: i64 = 1_000_000;
+const DEFAULT_COUNTER_MAX: i64 = 100;
+const DEFAULT_COLOR: [(&str, f64); 3] = [("ColorR", 0.8), ("ColorG", 0.5), ("ColorB", 0.2)];
+const MAX_ABILITIES: usize = 50;
+const ABILITY_FIELDS: [(&str, usize); 3] = [("Name", 64), ("Effect", 200), ("Uses", 40)];
+const MAX_ORIGIN_LENGTH: usize = 64;
+
+// Pas encore d'inventaire : le bonus d'équipement vaut 0, le plafond est déjà appliqué.
+const EQUIPMENT_BONUS: i64 = 0;
+
+const RULE_LISTS: [&str; 7] = [
+    "Attributes",
+    "Combat",
+    "Skills",
+    "Roles",
+    "Classes",
+    "Ranks",
+    "Milestones",
+];
+
+fn new_id() -> String {
+    let mut rng = rand::thread_rng();
+    (0..8)
+        .map(|_| HEX_CHARS[rng.gen_range(0..HEX_CHARS.len())] as char)
+        .collect()
+}
+
+fn int(value: Option<&Value>) -> i64 {
+    let Some(Value::Number(n)) = value else {
+        return 0;
+    };
+    n.as_i64()
+        .or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.trunc() as i64)
+        })
+        .unwrap_or(0)
+        .clamp(-VALUE_LIMIT, VALUE_LIMIT)
+}
+
+fn text(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or("").trim()
+}
+
+fn rows<'a>(
+    parent: &'a Map<String, Value>,
+    key: &str,
+) -> impl Iterator<Item = &'a Map<String, Value>> {
+    parent
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+}
+
+fn id_of(row: &Map<String, Value>) -> Option<&str> {
+    row.get("Id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn identified<'a>(
+    parent: &'a Map<String, Value>,
+    key: &str,
+) -> impl Iterator<Item = (&'a str, &'a Map<String, Value>)> {
+    rows(parent, key).filter_map(|row| Some((id_of(row)?, row)))
+}
+
+struct Attribute {
+    id: String,
+    name: String,
+    base: i64,
+}
+
+struct CombatValue {
+    id: String,
+    name: String,
+    base: String,
+    cap: i64,
+}
+
+struct Skill {
+    id: String,
+    name: String,
+    attribute_id: String,
+}
+
+struct Role {
+    id: String,
+    base_hp: i64,
+}
+
+struct Class {
+    id: String,
+    role_id: String,
+    attack_attribute_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rank {
+    pub id: String,
+    pub name: String,
+    pub xp: i64,
+    pub abilities: i64,
+}
+
+struct Milestone {
+    xp: i64,
+    attribute_points: i64,
+    skill_points: i64,
+}
+
+pub struct Rules {
+    attributes: Vec<Attribute>,
+    attribute_points: i64,
+    hp_attribute: Option<String>,
+    combat: Vec<CombatValue>,
+    skills: Vec<Skill>,
+    skill_points: i64,
+    skill_cap: i64,
+    roles: Vec<Role>,
+    classes: Vec<Class>,
+    ranks: Vec<Rank>,
+    milestones: Vec<Milestone>,
+    xp_counter_id: Option<String>,
+}
+
+impl Rules {
+    /// `None` quand le modèle n'a pas de règles de progression actives : la fiche reste alors
+    /// une fiche simple, dont les stats sont saisies à la main.
+    pub fn from_template(template: &Value) -> Option<Rules> {
+        let block = template.get("Ashfall")?.as_object()?;
+        if block.get("Enabled") == Some(&Value::Bool(false)) {
+            return None;
+        }
+
+        let mut ranks: Vec<Rank> = identified(block, "Ranks")
+            .map(|(id, r)| Rank {
+                id: id.to_string(),
+                name: text(r.get("Name")).to_string(),
+                xp: int(r.get("Xp")),
+                abilities: int(r.get("Abilities")),
+            })
+            .collect();
+        ranks.sort_by_key(|r| r.xp);
+
+        Some(Rules {
+            attributes: identified(block, "Attributes")
+                .map(|(id, a)| Attribute {
+                    id: id.to_string(),
+                    name: text(a.get("Name")).to_string(),
+                    base: int(a.get("Default")),
+                })
+                .collect(),
+            attribute_points: int(block.get("AttributePoints")),
+            hp_attribute: block
+                .get("Hp")
+                .and_then(Value::as_object)
+                .map(|hp| text(hp.get("AttributeId")).to_string()),
+            combat: identified(block, "Combat")
+                .map(|(id, c)| CombatValue {
+                    id: id.to_string(),
+                    name: text(c.get("Name")).to_string(),
+                    base: text(c.get("Base")).to_string(),
+                    cap: int(c.get("Cap")),
+                })
+                .collect(),
+            skills: identified(block, "Skills")
+                .map(|(id, s)| Skill {
+                    id: id.to_string(),
+                    name: text(s.get("Name")).to_string(),
+                    attribute_id: text(s.get("AttributeId")).to_string(),
+                })
+                .collect(),
+            skill_points: int(block.get("SkillPoints")),
+            skill_cap: int(block.get("SkillCap")),
+            roles: identified(block, "Roles")
+                .map(|(id, r)| Role {
+                    id: id.to_string(),
+                    base_hp: int(r.get("BaseHp")),
+                })
+                .collect(),
+            classes: identified(block, "Classes")
+                .map(|(id, c)| Class {
+                    id: id.to_string(),
+                    role_id: text(c.get("RoleId")).to_string(),
+                    attack_attribute_id: text(c.get("AttackAttributeId")).to_string(),
+                })
+                .collect(),
+            ranks,
+            milestones: rows(block, "Milestones")
+                .map(|m| Milestone {
+                    xp: int(m.get("Xp")),
+                    attribute_points: int(m.get("AttributePoints")),
+                    skill_points: int(m.get("SkillPoints")),
+                })
+                .collect(),
+            xp_counter_id: Some(text(block.get("XpCounterId")).to_string())
+                .filter(|id| !id.is_empty()),
+        })
+    }
+
+    fn computed_ids(&self) -> HashSet<&str> {
+        self.combat
+            .iter()
+            .map(|c| c.id.as_str())
+            .chain(self.skills.iter().map(|s| s.id.as_str()))
+            .chain(self.attributes.iter().map(|a| a.id.as_str()))
+            .collect()
+    }
+}
+
+struct Choices {
+    class_id: String,
+    attributes: HashMap<String, i64>,
+    skills: HashMap<String, i64>,
+    abilities: i64,
+}
+
+impl Choices {
+    fn from_sheet(sheet: &Value) -> Choices {
+        let block = sheet.get("Ashfall").and_then(Value::as_object);
+        let points = |key: &str| -> HashMap<String, i64> {
+            block
+                .and_then(|b| b.get(key))
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter(|(_, v)| v.is_number())
+                        .map(|(id, v)| (id.clone(), int(Some(v))))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Choices {
+            class_id: block
+                .map(|b| text(b.get("ClassId")).to_string())
+                .unwrap_or_default(),
+            attributes: points("Attributes"),
+            skills: points("Skills"),
+            abilities: block.map(|b| rows(b, "Abilities").count()).unwrap_or(0) as i64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Budget {
+    pub available: i64,
+    pub used: i64,
+}
+
+impl Budget {
+    fn exceeded(&self) -> bool {
+        self.used > self.available
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputedStat {
+    pub id: String,
+    pub name: String,
+    pub modifier: i64,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Computed {
+    pub xp: i64,
+    pub rank: Option<Rank>,
+    pub next_rank: Option<Rank>,
+    pub attribute_points: Budget,
+    pub skill_points: Budget,
+    pub abilities: Budget,
+    pub hp_max: Option<i64>,
+    pub stats: Vec<ComputedStat>,
+    /// Points placés sur un attribut, une compétence ou une classe que le modèle n'a plus :
+    /// ignorés au calcul, jamais effacés de la fiche.
+    pub orphans: Vec<String>,
+    pub over_budget: bool,
+}
+
+impl Computed {
+    /// Vrai si un budget déjà dépassé l'est davantage, ou si un budget respecté ne l'est plus.
+    pub fn worsens(&self, before: &Computed) -> bool {
+        let worse = |now: &Budget, then: &Budget| now.exceeded() && now.used > then.used;
+        worse(&self.attribute_points, &before.attribute_points)
+            || worse(&self.skill_points, &before.skill_points)
+            || worse(&self.abilities, &before.abilities)
+    }
+}
+
+fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
+    let xp = xp.max(0);
+    let spent = |map: &HashMap<String, i64>, id: &str| map.get(id).copied().unwrap_or(0);
+    let attribute = |id: &str| {
+        rules
+            .attributes
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.base + spent(&choices.attributes, id))
+            .unwrap_or(0)
+    };
+
+    let class = rules.classes.iter().find(|c| c.id == choices.class_id);
+    let role = class.and_then(|c| rules.roles.iter().find(|r| r.id == c.role_id));
+    let rank = rules.ranks.iter().rfind(|r| r.xp <= xp);
+    let next_rank = rules.ranks.iter().find(|r| r.xp > xp);
+    let reached = || rules.milestones.iter().filter(|m| m.xp <= xp);
+
+    let combat = rules.combat.iter().map(|c| {
+        let base = if c.base == "class" {
+            class
+                .map(|k| attribute(&k.attack_attribute_id))
+                .unwrap_or(0)
+        } else {
+            attribute(&c.base)
+        };
+        (&c.id, &c.name, base + EQUIPMENT_BONUS.min(c.cap), "combat")
+    });
+    let skills = rules.skills.iter().map(|s| {
+        let total = attribute(&s.attribute_id)
+            + spent(&choices.skills, &s.id)
+            + EQUIPMENT_BONUS.min(rules.skill_cap);
+        (&s.id, &s.name, total, "skill")
+    });
+    let attributes = rules
+        .attributes
+        .iter()
+        .map(|a| (&a.id, &a.name, attribute(&a.id), "attribute"));
+    let stats = combat
+        .chain(skills)
+        .chain(attributes)
+        .filter(|(_, name, _, _)| !name.is_empty())
+        .map(|(id, name, modifier, kind)| ComputedStat {
+            id: id.clone(),
+            name: name.clone(),
+            modifier,
+            kind,
+        })
+        .collect();
+
+    let mut orphans: Vec<String> = choices
+        .attributes
+        .iter()
+        .filter(|(id, n)| **n != 0 && !rules.attributes.iter().any(|a| a.id == **id))
+        .chain(
+            choices
+                .skills
+                .iter()
+                .filter(|(id, n)| **n != 0 && !rules.skills.iter().any(|s| s.id == **id)),
+        )
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !choices.class_id.is_empty() && class.is_none() {
+        orphans.push(choices.class_id.clone());
+    }
+    orphans.sort();
+
+    let attribute_points = Budget {
+        available: rules.attribute_points + reached().map(|m| m.attribute_points).sum::<i64>(),
+        used: rules
+            .attributes
+            .iter()
+            .map(|a| spent(&choices.attributes, &a.id))
+            .sum(),
+    };
+    let skill_points = Budget {
+        available: rules.skill_points + reached().map(|m| m.skill_points).sum::<i64>(),
+        used: rules
+            .skills
+            .iter()
+            .map(|s| spent(&choices.skills, &s.id))
+            .sum(),
+    };
+    let abilities = Budget {
+        available: rank.map(|r| r.abilities).unwrap_or(0),
+        used: choices.abilities,
+    };
+
+    Computed {
+        xp,
+        rank: rank.cloned(),
+        next_rank: next_rank.cloned(),
+        hp_max: match (&rules.hp_attribute, role) {
+            (Some(id), Some(role)) => Some((role.base_hp + attribute(id)).max(0)),
+            _ => None,
+        },
+        over_budget: attribute_points.exceeded() || skill_points.exceeded() || abilities.exceeded(),
+        attribute_points,
+        skill_points,
+        abilities,
+        stats,
+        orphans,
+    }
+}
+
+pub struct Flattened {
+    /// La fiche telle que le plugin la lit : stats, PV max et compteur d'expérience calculés,
+    /// lignes alignées sur le modèle courant.
+    pub sheet: Value,
+    pub computed: Option<Computed>,
+}
+
+pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
+    let empty = Map::new();
+    let template_fields = template.as_object().unwrap_or(&empty);
+    let stored = sheet.as_object().unwrap_or(&empty);
+    let rules = Rules::from_template(template);
+    let computed = rules
+        .as_ref()
+        .map(|r| compute(r, &Choices::from_sheet(sheet), xp));
+    let mut out = stored.clone();
+
+    let computed_ids = rules.as_ref().map(Rules::computed_ids).unwrap_or_default();
+    let mut stats: Vec<Value> = computed
+        .iter()
+        .flat_map(|c| &c.stats)
+        .map(|s| json!({ "Id": s.id, "Name": s.name, "Modifier": s.modifier }))
+        .collect();
+    for (id, def) in identified(template_fields, "StatDefinitions") {
+        let name = text(def.get("Name"));
+        if name.is_empty() || computed_ids.contains(id) {
+            continue;
+        }
+        let modifier = identified(stored, "Stats")
+            .find(|(stat_id, _)| *stat_id == id)
+            .map(|(_, stat)| int(stat.get("Modifier")))
+            .unwrap_or_else(|| int(def.get("DefaultValue")));
+        stats.push(json!({ "Id": id, "Name": name, "Modifier": modifier }));
+    }
+    out.insert("Stats".into(), Value::Array(stats));
+
+    let xp_counter = rules.as_ref().and_then(|r| r.xp_counter_id.as_deref());
+    let mut counters = Vec::new();
+    for (id, def) in identified(template_fields, "CounterDefinitions") {
+        let name = text(def.get("Name"));
+        if name.is_empty() {
+            continue;
+        }
+        let current = identified(stored, "Counters")
+            .find(|(counter_id, _)| *counter_id == id)
+            .map(|(_, counter)| counter);
+        let default_max = match def.get("DefaultMax") {
+            Some(Value::Number(_)) => int(def.get("DefaultMax")),
+            _ => DEFAULT_COUNTER_MAX,
+        };
+        let (mut value, mut max) = current
+            .map(|c| (int(c.get("Value")), int(c.get("Max"))))
+            .unwrap_or((default_max, default_max));
+        if let (Some(c), true) = (&computed, xp_counter == Some(id)) {
+            value = c.xp;
+            max =
+                c.xp.max(c.next_rank.as_ref().map(|r| r.xp).unwrap_or(c.xp))
+                    .max(1);
+        }
+        let mut row = Map::new();
+        row.insert("Id".into(), json!(id));
+        row.insert("Name".into(), json!(name));
+        row.insert("Value".into(), json!(value));
+        row.insert("Max".into(), json!(max));
+        for (key, fallback) in DEFAULT_COLOR {
+            let color = [def.get(key), current.and_then(|c| c.get(key))]
+                .into_iter()
+                .flatten()
+                .find(|v| v.is_number())
+                .cloned()
+                .unwrap_or_else(|| json!(fallback));
+            row.insert(key.into(), color);
+        }
+        counters.push(Value::Object(row));
+    }
+    out.insert("Counters".into(), Value::Array(counters));
+
+    if let Some(max) = computed.as_ref().and_then(|c| c.hp_max) {
+        let hp = int(stored.get("Hp"));
+        let was_full = hp >= int(stored.get("HpMax"));
+        out.insert("HpMax".into(), json!(max));
+        out.insert("Hp".into(), json!(if was_full { max } else { hp.min(max) }));
+    }
+
+    if let Some(name) = template_fields.get("Name").and_then(Value::as_str) {
+        out.insert("TemplateName".into(), json!(name));
+    }
+
+    Flattened {
+        sheet: Value::Object(out),
+        computed,
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Rejection {
+    pub error: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+}
+
+impl Rejection {
+    pub fn new(error: &'static str) -> Rejection {
+        Rejection {
+            error,
+            list: None,
+            row: None,
+        }
+    }
+
+    fn at(error: &'static str, list: &'static str, row: usize) -> Rejection {
+        Rejection {
+            error,
+            list: Some(list),
+            row: Some(row),
+        }
+    }
+}
+
+fn clean_int(row: &mut Map<String, Value>, key: &str, floor: Option<i64>) {
+    let value = int(row.get(key));
+    row.insert(key.into(), json!(floor.map_or(value, |f| value.max(f))));
+}
+
+fn clean_text(row: &mut Map<String, Value>, key: &str, uppercase: bool) {
+    let value = text(row.get(key));
+    let value = if uppercase {
+        value.to_uppercase()
+    } else {
+        value.to_string()
+    };
+    row.insert(key.into(), json!(value));
+}
+
+/// Met le modèle sous sa forme stockée : lignes identifiées, nombres bornés, rangs et paliers
+/// triés, et définitions de stats régénérées depuis les règles. Refuse un modèle dont les
+/// règles actives sont incomplètes.
+pub fn normalize_template(template: &mut Value) -> Result<(), Rejection> {
+    let Some(fields) = template.as_object_mut() else {
+        return Err(Rejection::new("invalid_ruleset"));
+    };
+    if text(fields.get("Name")).is_empty() {
+        return Err(Rejection::new("invalid_name"));
+    }
+    clean_text(fields, "Name", false);
+
+    let Some(Value::Object(block)) = fields.get_mut("Ashfall") else {
+        fields.remove("Ashfall");
+        return Ok(());
+    };
+
+    let enabled = block.get("Enabled") != Some(&Value::Bool(false));
+    block.insert("Enabled".into(), json!(enabled));
+    block.insert("Version".into(), json!(RULES_VERSION));
+    for key in ["AttributePoints", "SkillPoints", "SkillCap"] {
+        clean_int(block, key, Some(0));
+    }
+    if !matches!(block.get("Hp"), Some(Value::Object(_))) {
+        block.insert("Hp".into(), Value::Null);
+    }
+    if text(block.get("XpCounterId")).is_empty() {
+        block.insert("XpCounterId".into(), Value::Null);
+    }
+
+    let mut seen = HashSet::new();
+    for list in RULE_LISTS {
+        let mut cleaned: Vec<Value> = Vec::new();
+        let items = match block.remove(list) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        for item in items {
+            let Value::Object(mut row) = item else {
+                continue;
+            };
+            if id_of(&row).is_none() {
+                row.insert("Id".into(), json!(new_id()));
+            }
+            if !seen.insert(id_of(&row).unwrap_or_default().to_string()) {
+                return Err(Rejection::at("duplicate_id", list, cleaned.len()));
+            }
+            match list {
+                "Attributes" => {
+                    clean_text(&mut row, "Name", false);
+                    clean_text(&mut row, "Abbr", true);
+                    clean_int(&mut row, "Default", None);
+                }
+                "Combat" => {
+                    clean_text(&mut row, "Name", false);
+                    clean_text(&mut row, "Abbr", true);
+                    clean_int(&mut row, "Cap", Some(0));
+                }
+                "Skills" | "Classes" => clean_text(&mut row, "Name", false),
+                "Roles" => {
+                    clean_text(&mut row, "Name", false);
+                    clean_int(&mut row, "BaseHp", Some(0));
+                }
+                "Ranks" => {
+                    clean_text(&mut row, "Name", false);
+                    clean_int(&mut row, "Xp", Some(0));
+                    clean_int(&mut row, "Abilities", Some(0));
+                }
+                _ => {
+                    clean_int(&mut row, "Xp", Some(0));
+                    clean_int(&mut row, "AttributePoints", Some(0));
+                    clean_int(&mut row, "SkillPoints", Some(0));
+                }
+            }
+            if enabled && list != "Milestones" {
+                if text(row.get("Name")).is_empty() {
+                    return Err(Rejection::at("missing_name", list, cleaned.len()));
+                }
+                if list == "Attributes" && text(row.get("Abbr")).is_empty() {
+                    return Err(Rejection::at("missing_abbreviation", list, cleaned.len()));
+                }
+            }
+            cleaned.push(Value::Object(row));
+        }
+        if matches!(list, "Ranks" | "Milestones") {
+            cleaned.sort_by_key(|row| int(row.get("Xp")));
+        }
+        if enabled && list == "Ranks" && cleaned.is_empty() {
+            return Err(Rejection::new("missing_rank"));
+        }
+        block.insert(list.into(), Value::Array(cleaned));
+    }
+
+    let mut definitions = Vec::new();
+    if enabled {
+        for (list, default_key) in [
+            ("Combat", None),
+            ("Skills", None),
+            ("Attributes", Some("Default")),
+        ] {
+            for (id, row) in identified(block, list) {
+                definitions.push(json!({
+                    "Id": id,
+                    "Name": text(row.get("Name")),
+                    "DefaultValue": default_key.map_or(0, |key| int(row.get(key))),
+                }));
+            }
+        }
+    }
+    let manual: Vec<Value> = identified(fields, "StatDefinitions")
+        .filter(|(id, _)| !seen.contains(*id))
+        .map(|(_, def)| Value::Object(def.clone()))
+        .collect();
+    definitions.extend(manual);
+    fields.insert("StatDefinitions".into(), Value::Array(definitions));
+    Ok(())
+}
+
+/// Met les choix du joueur sous leur forme stockée. Les points placés sur une ligne que le
+/// modèle n'a plus sont gardés tels quels : seul le calcul les ignore.
+pub fn normalize_sheet(sheet: &mut Value) -> Result<(), Rejection> {
+    let Some(fields) = sheet.as_object_mut() else {
+        return Err(Rejection::new("invalid_sheet"));
+    };
+    let Some(Value::Object(block)) = fields.get_mut("Ashfall") else {
+        fields.remove("Ashfall");
+        return Ok(());
+    };
+
+    block.insert("Version".into(), json!(RULES_VERSION));
+    let class_id = text(block.get("ClassId")).to_string();
+    block.insert(
+        "ClassId".into(),
+        if class_id.is_empty() {
+            Value::Null
+        } else {
+            json!(class_id)
+        },
+    );
+    let origin: String = text(block.get("Origin"))
+        .chars()
+        .take(MAX_ORIGIN_LENGTH)
+        .collect();
+    block.insert("Origin".into(), json!(origin));
+
+    for key in ["Attributes", "Skills"] {
+        let mut kept = Map::new();
+        if let Some(Value::Object(points)) = block.remove(key) {
+            for (id, value) in points {
+                let spent = match value.as_i64() {
+                    Some(n) if (0..=VALUE_LIMIT).contains(&n) => n,
+                    _ => return Err(Rejection::new("invalid_allocation")),
+                };
+                if spent > 0 {
+                    kept.insert(id, json!(spent));
+                }
+            }
+        }
+        block.insert(key.into(), Value::Object(kept));
+    }
+
+    let mut abilities = Vec::new();
+    for ability in rows(block, "Abilities") {
+        if text(ability.get("Name")).is_empty() {
+            continue;
+        }
+        let mut row = Map::new();
+        for (key, max) in ABILITY_FIELDS {
+            let value: String = text(ability.get(key)).chars().take(max).collect();
+            row.insert(key.into(), json!(value));
+        }
+        abilities.push(Value::Object(row));
+    }
+    if abilities.len() > MAX_ABILITIES {
+        return Err(Rejection::new("too_many_abilities"));
+    }
+    block.insert("Abilities".into(), Value::Array(abilities));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lys_dor() -> Value {
+        json!({
+            "Name": "Lys d'Or",
+            "StatDefinitions": [{ "Id": "m0000001", "Name": "Chance", "DefaultValue": 2 }],
+            "CounterDefinitions": [
+                { "Id": "k0000001", "Name": "Expérience", "DefaultMax": 100, "ColorR": 0.1, "ColorG": 0.2, "ColorB": 0.3 },
+                { "Id": "k0000002", "Name": "Destin", "DefaultMax": 3 },
+            ],
+            "Ashfall": {
+                "Enabled": true,
+                "Attributes": [
+                    { "Id": "a0000001", "Name": "Force", "Abbr": "for", "Default": 0 },
+                    { "Id": "a0000002", "Name": "Dextérité", "Abbr": "DEX", "Default": 0 },
+                    { "Id": "a0000003", "Name": "Vitalité", "Abbr": "VIT", "Default": 0 },
+                ],
+                "AttributePoints": 8,
+                "Hp": { "AttributeId": "a0000003", "Cap": 2 },
+                "Combat": [
+                    { "Id": "c0000001", "Name": "Attaque", "Abbr": "ATT", "Base": "class", "Cap": 2 },
+                    { "Id": "c0000002", "Name": "Défense", "Abbr": "DEF", "Base": "a0000003", "Cap": 2 },
+                ],
+                "Skills": [{ "Id": "s0000001", "Name": "Discrétion", "AttributeId": "a0000002" }],
+                "SkillPoints": 17,
+                "SkillCap": 2,
+                "Roles": [{ "Id": "r0000001", "Name": "Combattant corps-à-corps", "BaseHp": 7 }],
+                "Classes": [{ "Id": "l0000001", "Name": "Surineur / Ninja", "RoleId": "r0000001", "AttackAttributeId": "a0000002" }],
+                "Ranks": [
+                    { "Id": "g0000004", "Name": "Élite", "Xp": 60, "Abilities": 3 },
+                    { "Id": "g0000001", "Name": "Recrue", "Xp": 0, "Abilities": 0 },
+                    { "Id": "g0000005", "Name": "Champion", "Xp": 120, "Abilities": 5 },
+                ],
+                "Milestones": [{ "Id": "p0000001", "Xp": 30, "AttributePoints": 1, "SkillPoints": 2 }],
+                "XpCounterId": "k0000001",
+            },
+        })
+    }
+
+    fn eloise() -> Value {
+        json!({
+            "Name": "Éloïse",
+            "Hp": 100,
+            "HpMax": 100,
+            "Mp": 0,
+            "MpMax": 0,
+            "Stats": [{ "Id": "m0000001", "Name": "Chance", "Modifier": 5 }, { "Id": "zzzzzzzz", "Name": "Retirée", "Modifier": 9 }],
+            "Counters": [{ "Id": "k0000001", "Name": "Expérience", "Value": 999, "Max": 999 }],
+            "Ashfall": {
+                "ClassId": "l0000001",
+                "Attributes": { "a0000002": 4, "a0000003": 1 },
+                "Skills": { "s0000001": 5 },
+                "Abilities": [{ "Name": "Pas de l'ombre", "Effect": "", "Uses": "1× par combat" }],
+            },
+        })
+    }
+
+    fn stat(flat: &Flattened, name: &str) -> i64 {
+        flat.sheet["Stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["Name"] == name)
+            .unwrap_or_else(|| panic!("stat absente : {name}"))["Modifier"]
+            .as_i64()
+            .unwrap()
+    }
+
+    #[test]
+    fn fiche_de_reference() {
+        let flat = flatten(&lys_dor(), &eloise(), 60);
+        let computed = flat.computed.as_ref().unwrap();
+        assert_eq!(stat(&flat, "Attaque"), 4);
+        assert_eq!(stat(&flat, "Défense"), 1);
+        assert_eq!(stat(&flat, "Discrétion"), 9);
+        assert_eq!(stat(&flat, "Chance"), 5);
+        assert_eq!(flat.sheet["HpMax"], 8);
+        assert_eq!(flat.sheet["Hp"], 8);
+        assert_eq!(computed.rank.as_ref().unwrap().name, "Élite");
+        assert_eq!(computed.next_rank.as_ref().unwrap().name, "Champion");
+        assert_eq!(
+            computed.attribute_points,
+            Budget {
+                available: 9,
+                used: 5
+            }
+        );
+        assert_eq!(
+            computed.skill_points,
+            Budget {
+                available: 19,
+                used: 5
+            }
+        );
+        assert_eq!(
+            computed.abilities,
+            Budget {
+                available: 3,
+                used: 1
+            }
+        );
+        assert!(!computed.over_budget);
+        assert!(computed.orphans.is_empty());
+        assert_eq!(flat.sheet["TemplateName"], "Lys d'Or");
+    }
+
+    #[test]
+    fn stats_dans_l_ordre_du_modele_sans_les_lignes_retirees() {
+        let flat = flatten(&lys_dor(), &eloise(), 0);
+        let names: Vec<&str> = flat.sheet["Stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["Name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Attaque",
+                "Défense",
+                "Discrétion",
+                "Force",
+                "Dextérité",
+                "Vitalité",
+                "Chance"
+            ]
+        );
+    }
+
+    #[test]
+    fn compteur_d_experience_et_compteurs_alignes() {
+        let flat = flatten(&lys_dor(), &eloise(), 75);
+        let counters = flat.sheet["Counters"].as_array().unwrap();
+        assert_eq!(counters.len(), 2);
+        assert_eq!(counters[0]["Value"], 75);
+        assert_eq!(counters[0]["Max"], 120);
+        assert_eq!(counters[0]["ColorR"], 0.1);
+        assert_eq!(counters[1]["Name"], "Destin");
+        assert_eq!(counters[1]["Value"], 3);
+        assert_eq!(counters[1]["Max"], 3);
+        assert_eq!(counters[1]["ColorR"], 0.8);
+
+        let last = flatten(&lys_dor(), &eloise(), 500);
+        assert_eq!(last.sheet["Counters"][0]["Max"], 500);
+        let zero = flatten(&lys_dor(), &json!({}), 0);
+        assert_eq!(zero.sheet["Counters"][0]["Max"], 60);
+    }
+
+    #[test]
+    fn paliers_atteints_au_seuil_exact() {
+        let below = flatten(&lys_dor(), &eloise(), 29).computed.unwrap();
+        let at = flatten(&lys_dor(), &eloise(), 30).computed.unwrap();
+        assert_eq!(below.attribute_points.available, 8);
+        assert_eq!(at.attribute_points.available, 9);
+        assert_eq!(at.skill_points.available, 19);
+        assert_eq!(below.rank.unwrap().name, "Recrue");
+        assert_eq!(
+            flatten(&lys_dor(), &eloise(), 59)
+                .computed
+                .unwrap()
+                .rank
+                .unwrap()
+                .name,
+            "Recrue"
+        );
+    }
+
+    #[test]
+    fn sans_classe_le_pv_max_de_la_fiche_est_garde() {
+        let mut sheet = eloise();
+        sheet["Ashfall"]["ClassId"] = Value::Null;
+        sheet["Hp"] = json!(40);
+        let flat = flatten(&lys_dor(), &sheet, 0);
+        assert_eq!(flat.computed.as_ref().unwrap().hp_max, None);
+        assert_eq!(flat.sheet["HpMax"], 100);
+        assert_eq!(flat.sheet["Hp"], 40);
+        assert_eq!(stat(&flat, "Attaque"), 0);
+    }
+
+    #[test]
+    fn pv_entames_bornes_au_nouveau_maximum() {
+        let mut sheet = eloise();
+        sheet["Hp"] = json!(5);
+        assert_eq!(flatten(&lys_dor(), &sheet, 0).sheet["Hp"], 5);
+        sheet["Hp"] = json!(50);
+        assert_eq!(flatten(&lys_dor(), &sheet, 0).sheet["Hp"], 8);
+    }
+
+    #[test]
+    fn points_orphelins_ignores_et_signales() {
+        let mut sheet = eloise();
+        sheet["Ashfall"]["Attributes"]["disparu1"] = json!(6);
+        sheet["Ashfall"]["Skills"]["disparu2"] = json!(3);
+        sheet["Ashfall"]["ClassId"] = json!("disparu3");
+        let computed = flatten(&lys_dor(), &sheet, 0).computed.unwrap();
+        assert_eq!(computed.attribute_points.used, 5);
+        assert_eq!(computed.skill_points.used, 5);
+        assert_eq!(computed.orphans, ["disparu1", "disparu2", "disparu3"]);
+    }
+
+    #[test]
+    fn depassement_signale_et_aggravation_detectee() {
+        let at = |force: i64| {
+            let mut sheet = eloise();
+            sheet["Ashfall"]["Attributes"]["a0000001"] = json!(force);
+            flatten(&lys_dor(), &sheet, 60).computed.unwrap()
+        };
+        let before = at(0);
+        assert!(!before.over_budget);
+        assert!(!at(4).over_budget);
+
+        let over = at(5);
+        assert!(over.over_budget);
+        assert!(over.worsens(&before));
+
+        let nearer = at(6);
+        assert!(nearer.over_budget);
+        assert!(!nearer.worsens(&at(10)));
+        assert!(!nearer.worsens(&nearer));
+
+        let recruit = flatten(&lys_dor(), &eloise(), 0).computed.unwrap();
+        assert_eq!(
+            recruit.abilities,
+            Budget {
+                available: 0,
+                used: 1
+            }
+        );
+        assert!(recruit.over_budget);
+    }
+
+    #[test]
+    fn regles_desactivees_ou_absentes() {
+        let mut template = lys_dor();
+        template["Ashfall"]["Enabled"] = json!(false);
+        let flat = flatten(&template, &eloise(), 60);
+        assert!(flat.computed.is_none());
+        assert_eq!(flat.sheet["HpMax"], 100);
+        assert_eq!(flat.sheet["Counters"][0]["Value"], 999);
+        let names: Vec<&str> = flat.sheet["Stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["Name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Chance"]);
+    }
+
+    #[test]
+    fn modele_normalise() {
+        let mut template = lys_dor();
+        template["Ashfall"]["Skills"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "Name": "  Acrobaties ", "AttributeId": "a0000002" }));
+        template["StatDefinitions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "Id": "c0000001", "Name": "Attaque", "DefaultValue": 0 }));
+        normalize_template(&mut template).unwrap();
+
+        let rules = &template["Ashfall"];
+        assert_eq!(rules["Attributes"][0]["Abbr"], "FOR");
+        let ranks: Vec<&str> = rules["Ranks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["Name"].as_str().unwrap())
+            .collect();
+        assert_eq!(ranks, ["Recrue", "Élite", "Champion"]);
+        let added = &rules["Skills"][1];
+        assert_eq!(added["Name"], "Acrobaties");
+        assert_eq!(added["Id"].as_str().unwrap().len(), 8);
+
+        let names: Vec<&str> = template["StatDefinitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["Name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Attaque",
+                "Défense",
+                "Discrétion",
+                "Acrobaties",
+                "Force",
+                "Dextérité",
+                "Vitalité",
+                "Chance"
+            ]
+        );
+
+        let mut again = template.clone();
+        normalize_template(&mut again).unwrap();
+        assert_eq!(again, template);
+    }
+
+    #[test]
+    fn modele_incomplet_refuse() {
+        let mut unnamed = lys_dor();
+        unnamed["Ashfall"]["Combat"][1]["Name"] = json!("  ");
+        assert_eq!(
+            normalize_template(&mut unnamed),
+            Err(Rejection::at("missing_name", "Combat", 1))
+        );
+
+        let mut no_rank = lys_dor();
+        no_rank["Ashfall"]["Ranks"] = json!([]);
+        assert_eq!(
+            normalize_template(&mut no_rank),
+            Err(Rejection::new("missing_rank"))
+        );
+
+        let mut twice = lys_dor();
+        twice["Ashfall"]["Skills"][0]["Id"] = json!("a0000001");
+        assert_eq!(
+            normalize_template(&mut twice),
+            Err(Rejection::at("duplicate_id", "Skills", 0))
+        );
+
+        let mut disabled = lys_dor();
+        disabled["Ashfall"]["Enabled"] = json!(false);
+        disabled["Ashfall"]["Ranks"] = json!([]);
+        normalize_template(&mut disabled).unwrap();
+        assert_eq!(disabled["StatDefinitions"].as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            normalize_template(&mut json!([])),
+            Err(Rejection::new("invalid_ruleset"))
+        );
+        assert_eq!(
+            normalize_template(&mut json!({})),
+            Err(Rejection::new("invalid_name"))
+        );
+    }
+
+    #[test]
+    fn choix_normalises() {
+        let mut sheet = eloise();
+        sheet["Ashfall"]["Attributes"]["a0000001"] = json!(0);
+        sheet["Ashfall"]["Attributes"]["disparu1"] = json!(2);
+        sheet["Ashfall"]["Abilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "Name": " ", "Effect": "sans nom" }));
+        normalize_sheet(&mut sheet).unwrap();
+        let block = &sheet["Ashfall"];
+        assert!(block["Attributes"].get("a0000001").is_none());
+        assert_eq!(block["Attributes"]["disparu1"], 2);
+        assert_eq!(block["Abilities"].as_array().unwrap().len(), 1);
+        assert_eq!(block["Abilities"][0]["Effect"], "");
+
+        for bad in [json!(-1), json!(1.5), json!("3"), json!(VALUE_LIMIT + 1)] {
+            let mut sheet = eloise();
+            sheet["Ashfall"]["Skills"]["s0000001"] = bad;
+            assert_eq!(
+                normalize_sheet(&mut sheet),
+                Err(Rejection::new("invalid_allocation"))
+            );
+        }
+    }
+
+    fn golden() -> Value {
+        serde_json::from_str(include_str!("golden.json")).unwrap()
+    }
+
+    #[test]
+    fn calcul_identique_a_celui_du_portail() {
+        let golden = golden();
+        let rulesets = golden["rulesets"].as_array().unwrap();
+        let mut runs = 0;
+        for case in golden["cases"].as_array().unwrap() {
+            let template = &rulesets[case["ruleset"].as_u64().unwrap() as usize];
+            for run in case["runs"].as_array().unwrap() {
+                let xp = run["xp"].as_i64().unwrap();
+                let expected = &run["expected"];
+                let context = format!("{}, fiche {}, {} XP", template["Name"], case["sheet"], xp);
+                let flat = flatten(template, &case["sheet"], xp);
+                let Some(c) = &flat.computed else {
+                    assert!(expected.is_null(), "{context}");
+                    continue;
+                };
+                let stats: Vec<Value> = c.stats.iter().map(|s| json!([s.id, s.modifier])).collect();
+                let pair = |b: &Budget| json!([b.used, b.available]);
+                assert_eq!(json!(stats), expected["stats"], "{context}");
+                assert_eq!(json!(c.xp), expected["xp"], "{context}");
+                assert_eq!(json!(c.hp_max), expected["hpMax"], "{context}");
+                assert_eq!(
+                    json!(c.rank.as_ref().map(|r| &r.id)),
+                    expected["rank"],
+                    "{context}"
+                );
+                assert_eq!(
+                    json!(c.next_rank.as_ref().map(|r| &r.id)),
+                    expected["nextRank"],
+                    "{context}"
+                );
+                assert_eq!(
+                    pair(&c.attribute_points),
+                    expected["attributes"],
+                    "{context}"
+                );
+                assert_eq!(pair(&c.skill_points), expected["skills"], "{context}");
+                assert_eq!(pair(&c.abilities), expected["abilities"], "{context}");
+                assert_eq!(
+                    flat.sheet["Counters"][0]["Max"], expected["xpMax"],
+                    "{context}"
+                );
+                runs += 1;
+            }
+        }
+        assert!(runs > 200, "{runs} calculs comparés seulement");
+    }
+
+    #[test]
+    fn normalisation_identique_a_celle_du_portail() {
+        let golden = golden();
+        let entries = golden["normalized"].as_array().unwrap();
+        assert!(entries.len() >= 5);
+        for entry in entries {
+            let mut template = json!({ "Name": "Modèle", "Ashfall": entry["raw"] });
+            normalize_template(&mut template).unwrap();
+            assert_eq!(template["Ashfall"], entry["rules"]);
+            assert_eq!(template["StatDefinitions"], entry["definitions"]);
+        }
+    }
+}
