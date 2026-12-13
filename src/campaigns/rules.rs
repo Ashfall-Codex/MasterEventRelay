@@ -224,6 +224,7 @@ impl Rules {
 
 struct Choices {
     class_id: String,
+    role_id: String,
     attributes: HashMap<String, i64>,
     skills: HashMap<String, i64>,
     abilities: i64,
@@ -244,10 +245,14 @@ impl Choices {
                 })
                 .unwrap_or_default()
         };
+        let id = |key: &str| {
+            block
+                .map(|b| text(b.get(key)).to_string())
+                .unwrap_or_default()
+        };
         Choices {
-            class_id: block
-                .map(|b| text(b.get("ClassId")).to_string())
-                .unwrap_or_default(),
+            class_id: id("ClassId"),
+            role_id: id("RoleId"),
             attributes: points("Attributes"),
             skills: points("Skills"),
             abilities: block.map(|b| rows(b, "Abilities").count()).unwrap_or(0) as i64,
@@ -367,6 +372,9 @@ fn orphans(rules: &Rules, choices: &Choices, class_known: bool) -> Vec<String> {
     if !choices.class_id.is_empty() && !class_known {
         orphans.push(choices.class_id.clone());
     }
+    if !choices.role_id.is_empty() && !rules.roles.iter().any(|r| r.id == choices.role_id) {
+        orphans.push(choices.role_id.clone());
+    }
     orphans.sort();
     orphans
 }
@@ -392,10 +400,16 @@ fn point_budgets(rules: &Rules, choices: &Choices, xp: i64) -> (Budget, Budget) 
     (attribute_points, skill_points)
 }
 
+/// Le rôle choisi sur la fiche l'emporte ; à défaut, celui de la classe.
+fn role<'a>(rules: &'a Rules, choices: &Choices, class: Option<&Class>) -> Option<&'a Role> {
+    let find = |id: &str| rules.roles.iter().find(|r| !id.is_empty() && r.id == id);
+    find(&choices.role_id).or_else(|| class.and_then(|c| find(&c.role_id)))
+}
+
 fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
     let xp = xp.max(0);
     let class = rules.classes.iter().find(|c| c.id == choices.class_id);
-    let role = class.and_then(|c| rules.roles.iter().find(|r| r.id == c.role_id));
+    let role = role(rules, choices, class);
     let rank = rules.ranks.iter().rfind(|r| r.xp <= xp);
     let (attribute_points, skill_points) = point_budgets(rules, choices, xp);
     let abilities = Budget {
@@ -736,15 +750,17 @@ pub fn normalize_sheet(sheet: &mut Value) -> Result<(), Rejection> {
     };
 
     block.insert("Version".into(), json!(RULES_VERSION));
-    let class_id = text(block.get("ClassId")).to_string();
-    block.insert(
-        "ClassId".into(),
-        if class_id.is_empty() {
-            Value::Null
-        } else {
-            json!(class_id)
-        },
-    );
+    for key in ["ClassId", "RoleId"] {
+        let id = text(block.get(key)).to_string();
+        block.insert(
+            key.into(),
+            if id.is_empty() {
+                Value::Null
+            } else {
+                json!(id)
+            },
+        );
+    }
     let origin: String = text(block.get("Origin"))
         .chars()
         .take(MAX_ORIGIN_LENGTH)
@@ -814,7 +830,10 @@ mod tests {
                 "Skills": [{ "Id": "s0000001", "Name": "Discrétion", "AttributeId": "a0000002" }],
                 "SkillPoints": 17,
                 "SkillCap": 2,
-                "Roles": [{ "Id": "r0000001", "Name": "Combattant corps-à-corps", "BaseHp": 7 }],
+                "Roles": [
+                    { "Id": "r0000001", "Name": "Combattant corps-à-corps", "BaseHp": 7 },
+                    { "Id": "r0000002", "Name": "Protecteur", "BaseHp": 9 },
+                ],
                 "Classes": [{ "Id": "l0000001", "Name": "Surineur / Ninja", "RoleId": "r0000001", "AttackAttributeId": "a0000002" }],
                 "Ranks": [
                     { "Id": "g0000004", "Name": "Élite", "Xp": 60, "Abilities": 3 },
@@ -965,6 +984,31 @@ mod tests {
         assert_eq!(flat.sheet["HpMax"], 100);
         assert_eq!(flat.sheet["Hp"], 40);
         assert_eq!(stat(&flat, "Attaque"), 0);
+    }
+
+    #[test]
+    fn role_de_la_fiche_prioritaire_sur_celui_de_la_classe() {
+        let mut sheet = eloise();
+        sheet["Ashfall"]["RoleId"] = json!("r0000002");
+        let flat = flatten(&lys_dor(), &sheet, 0);
+        assert_eq!(flat.sheet["HpMax"], 10);
+        assert!(flat.computed.as_ref().unwrap().orphans.is_empty());
+
+        sheet["Ashfall"]["ClassId"] = Value::Null;
+        let flat = flatten(&lys_dor(), &sheet, 0);
+        assert_eq!(flat.sheet["HpMax"], 10);
+        assert_eq!(stat(&flat, "Attaque"), 0);
+
+        let mut sheet = eloise();
+        sheet["Ashfall"]["RoleId"] = json!("disparu4");
+        let flat = flatten(&lys_dor(), &sheet, 0);
+        assert_eq!(flat.sheet["HpMax"], 8);
+        assert_eq!(flat.computed.unwrap().orphans, ["disparu4"]);
+
+        let mut template = lys_dor();
+        template["Ashfall"]["Classes"][0]["RoleId"] = json!("");
+        let computed = flatten(&template, &eloise(), 0).computed.unwrap();
+        assert_eq!(computed.hp_max, None);
     }
 
     #[test]
@@ -1135,8 +1179,11 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({ "Name": " ", "Effect": "sans nom" }));
+        sheet["Ashfall"]["RoleId"] = json!("");
         normalize_sheet(&mut sheet).unwrap();
         let block = &sheet["Ashfall"];
+        assert_eq!(block["RoleId"], Value::Null);
+        assert_eq!(block["ClassId"], "l0000001");
         assert!(block["Attributes"].get("a0000001").is_none());
         assert_eq!(block["Attributes"]["disparu1"], 2);
         assert_eq!(block["Abilities"].as_array().unwrap().len(), 1);
