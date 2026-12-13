@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::db;
 use crate::state::AppState;
 
-const TEMPLATE_MAX_SIZE: usize = 64 * 1024;
+pub(crate) const TEMPLATE_MAX_SIZE: usize = 64 * 1024;
 const LEADER_TOKEN_HEADER: &str = "x-leader-token";
 
 // Hash SHA-256 d'un token pour vérifier l'identité du créateur sans stocker le secret.
@@ -31,7 +31,7 @@ fn extract_token_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
 
 // Diffuse un message templateUpdated à tous les clients connectés, toutes rooms confondues.
 // Les clients filtrent eux-mêmes selon leurs abonnements locaux.
-fn broadcast_template_updated(state: &AppState, code: &str, version: i64, name: &str) {
+pub(crate) fn broadcast_template_updated(state: &AppState, code: &str, version: i64, name: &str) {
     // Champs préfixés "template*" pour éviter toute collision avec les champs génériques
     // déjà utilisés dans le protocole WS (playerVersion, roomKey, etc.).
     let msg = json!({

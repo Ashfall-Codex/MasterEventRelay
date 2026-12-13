@@ -53,7 +53,7 @@ fn forbidden() -> (StatusCode, Json<Value>) {
     )
 }
 
-fn not_found() -> (StatusCode, Json<Value>) {
+pub(crate) fn not_found() -> (StatusCode, Json<Value>) {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": "Not found" })),
@@ -79,7 +79,7 @@ fn read_only() -> (StatusCode, Json<Value>) {
 }
 
 /// Garde commune : token valide + identifier bien formé + compte existant.
-async fn guard(
+pub(crate) async fn guard(
     state: &AppState,
     headers: &HeaderMap,
     identifier: &str,

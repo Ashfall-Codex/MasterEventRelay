@@ -6,6 +6,7 @@ mod db;
 mod http;
 mod models;
 mod rate_limit;
+mod sharing;
 mod state;
 mod ws;
 
