@@ -845,7 +845,7 @@ mod tests {
         );
 
         ok(join(&conn, IESHA, code));
-        let spaced = format!("{}-{}", &code[..4].to_lowercase(), &code[4..]);
+        let spaced = format!("{}-{}", code[..4].to_lowercase(), &code[4..]);
         assert_eq!(ok(join(&conn, VEEN, &spaced))["role"], "player");
         ok(join(&conn, VEEN, code));
         let other = "55555555-5555-5555-5555-555555555555";
