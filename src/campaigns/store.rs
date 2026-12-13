@@ -9,80 +9,80 @@ const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const ID_LENGTH: usize = 32;
 const CODE_LENGTH: usize = 8;
 
-const CAMPAIGN_COLUMNS: &str =
-    "id, name, description, ruleset, ruleset_version, version, created_at, updated_at";
-const SHEET_COLUMNS: &str = "id, account, name, data, xp, version, created_at, updated_at";
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS campaign (
+        id               TEXT PRIMARY KEY,
+        name             TEXT NOT NULL,
+        description      TEXT NOT NULL DEFAULT '',
+        ruleset          TEXT NOT NULL,
+        ruleset_version  INTEGER NOT NULL DEFAULT 1,
+        version          INTEGER NOT NULL DEFAULT 1,
+        created_by       TEXT NOT NULL,
+        created_at       INTEGER NOT NULL,
+        updated_at       INTEGER NOT NULL,
+        archived_at      INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS campaign_member (
+        campaign_id  TEXT NOT NULL,
+        account      TEXT NOT NULL,
+        role         INTEGER NOT NULL,
+        joined_at    INTEGER NOT NULL,
+        PRIMARY KEY (campaign_id, account)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_campaign_member_account
+        ON campaign_member(account);
+
+    CREATE TABLE IF NOT EXISTS campaign_invite (
+        code         TEXT PRIMARY KEY,
+        campaign_id  TEXT NOT NULL,
+        role         INTEGER NOT NULL,
+        created_by   TEXT NOT NULL,
+        created_at   INTEGER NOT NULL,
+        expires_at   INTEGER NOT NULL,
+        max_uses     INTEGER NOT NULL,
+        uses         INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_campaign_invite_campaign
+        ON campaign_invite(campaign_id);
+
+    CREATE TABLE IF NOT EXISTS campaign_sheet (
+        id           TEXT PRIMARY KEY,
+        campaign_id  TEXT NOT NULL,
+        account      TEXT NOT NULL,
+        name         TEXT NOT NULL,
+        data         TEXT NOT NULL,
+        xp           INTEGER NOT NULL DEFAULT 0,
+        version      INTEGER NOT NULL DEFAULT 1,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL,
+        deleted_at   INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_campaign_sheet_campaign
+        ON campaign_sheet(campaign_id);
+    CREATE INDEX IF NOT EXISTS idx_campaign_sheet_account
+        ON campaign_sheet(account);
+
+    CREATE TABLE IF NOT EXISTS campaign_xp (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        sheet_id     TEXT NOT NULL,
+        delta        INTEGER NOT NULL,
+        reason       TEXT NOT NULL,
+        granted_by   TEXT NOT NULL,
+        request_key  TEXT NOT NULL,
+        created_at   INTEGER NOT NULL,
+        UNIQUE (sheet_id, request_key)
+    );";
 
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS campaign (
-            id               TEXT PRIMARY KEY,
-            name             TEXT NOT NULL,
-            description      TEXT NOT NULL DEFAULT '',
-            ruleset          TEXT NOT NULL,
-            ruleset_version  INTEGER NOT NULL DEFAULT 1,
-            version          INTEGER NOT NULL DEFAULT 1,
-            created_by       TEXT NOT NULL,
-            created_at       INTEGER NOT NULL,
-            updated_at       INTEGER NOT NULL,
-            archived_at      INTEGER
-        );
+    conn.execute_batch(SCHEMA)?;
+    link_accounts(conn)
+}
 
-        CREATE TABLE IF NOT EXISTS campaign_member (
-            campaign_id  TEXT NOT NULL,
-            account      TEXT NOT NULL,
-            role         INTEGER NOT NULL,
-            joined_at    INTEGER NOT NULL,
-            PRIMARY KEY (campaign_id, account)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_campaign_member_account
-            ON campaign_member(account);
-
-        CREATE TABLE IF NOT EXISTS campaign_invite (
-            code         TEXT PRIMARY KEY,
-            campaign_id  TEXT NOT NULL,
-            role         INTEGER NOT NULL,
-            created_by   TEXT NOT NULL,
-            created_at   INTEGER NOT NULL,
-            expires_at   INTEGER NOT NULL,
-            max_uses     INTEGER NOT NULL,
-            uses         INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_campaign_invite_campaign
-            ON campaign_invite(campaign_id);
-
-        CREATE TABLE IF NOT EXISTS campaign_sheet (
-            id           TEXT PRIMARY KEY,
-            campaign_id  TEXT NOT NULL,
-            account      TEXT NOT NULL,
-            name         TEXT NOT NULL,
-            data         TEXT NOT NULL,
-            xp           INTEGER NOT NULL DEFAULT 0,
-            version      INTEGER NOT NULL DEFAULT 1,
-            created_at   INTEGER NOT NULL,
-            updated_at   INTEGER NOT NULL,
-            deleted_at   INTEGER
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_campaign_sheet_campaign
-            ON campaign_sheet(campaign_id);
-        CREATE INDEX IF NOT EXISTS idx_campaign_sheet_account
-            ON campaign_sheet(account);
-
-        CREATE TABLE IF NOT EXISTS campaign_xp (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            sheet_id     TEXT NOT NULL,
-            delta        INTEGER NOT NULL,
-            reason       TEXT NOT NULL,
-            granted_by   TEXT NOT NULL,
-            request_key  TEXT NOT NULL,
-            created_at   INTEGER NOT NULL,
-            UNIQUE (sheet_id, request_key)
-        );",
-    )?;
-
+/// Le compte Ashfall derrière un compte du plugin : deux colonnes ajoutées à une table qui existait.
+fn link_accounts(conn: &Connection) -> rusqlite::Result<()> {
     let linked: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('me_account') WHERE name = 'ashfall_account')",
         [],
@@ -100,7 +100,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 fn random(chars: &[u8], length: usize) -> String {
     let mut rng = rand::thread_rng();
     (0..length)
-        .map(|_| chars[rng.gen_range(0..chars.len())] as char)
+        .filter_map(|_| chars.get(rng.gen_range(0..chars.len())))
+        .map(|&c| c as char)
         .collect()
 }
 
@@ -215,7 +216,8 @@ pub fn role_of(
 
 pub fn campaign(conn: &Connection, id: &str) -> rusqlite::Result<Option<Campaign>> {
     conn.query_row(
-        &format!("SELECT {CAMPAIGN_COLUMNS} FROM campaign WHERE id = ?1 AND archived_at IS NULL"),
+        "SELECT id, name, description, ruleset, ruleset_version, version, created_at, updated_at
+         FROM campaign WHERE id = ?1 AND archived_at IS NULL",
         params![id],
         campaign_row,
     )
@@ -456,21 +458,19 @@ pub fn sheets(
     campaign_id: &str,
     account: Option<&str>,
 ) -> rusqlite::Result<Vec<Sheet>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {SHEET_COLUMNS} FROM campaign_sheet
+    let mut stmt = conn.prepare(
+        "SELECT id, account, name, data, xp, version, created_at, updated_at FROM campaign_sheet
          WHERE campaign_id = ?1 AND deleted_at IS NULL AND (?2 IS NULL OR account = ?2)
-         ORDER BY name COLLATE NOCASE, id"
-    ))?;
+         ORDER BY name COLLATE NOCASE, id",
+    )?;
     let rows = stmt.query_map(params![campaign_id, account], sheet_row)?;
     rows.collect()
 }
 
 pub fn sheet(conn: &Connection, campaign_id: &str, id: &str) -> rusqlite::Result<Option<Sheet>> {
     conn.query_row(
-        &format!(
-            "SELECT {SHEET_COLUMNS} FROM campaign_sheet
-             WHERE campaign_id = ?1 AND id = ?2 AND deleted_at IS NULL"
-        ),
+        "SELECT id, account, name, data, xp, version, created_at, updated_at FROM campaign_sheet
+         WHERE campaign_id = ?1 AND id = ?2 AND deleted_at IS NULL",
         params![campaign_id, id],
         sheet_row,
     )

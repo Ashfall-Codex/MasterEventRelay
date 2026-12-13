@@ -29,7 +29,8 @@ const RULE_LISTS: [&str; 7] = [
 fn new_id() -> String {
     let mut rng = rand::thread_rng();
     (0..8)
-        .map(|_| HEX_CHARS[rng.gen_range(0..HEX_CHARS.len())] as char)
+        .filter_map(|_| HEX_CHARS.get(rng.gen_range(0..HEX_CHARS.len())))
+        .map(|&c| c as char)
         .collect()
 }
 
@@ -302,24 +303,21 @@ impl Computed {
     }
 }
 
-fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
-    let xp = xp.max(0);
-    let spent = |map: &HashMap<String, i64>, id: &str| map.get(id).copied().unwrap_or(0);
-    let attribute = |id: &str| {
-        rules
-            .attributes
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.base + spent(&choices.attributes, id))
-            .unwrap_or(0)
-    };
+fn points_spent(map: &HashMap<String, i64>, id: &str) -> i64 {
+    map.get(id).copied().unwrap_or(0)
+}
 
-    let class = rules.classes.iter().find(|c| c.id == choices.class_id);
-    let role = class.and_then(|c| rules.roles.iter().find(|r| r.id == c.role_id));
-    let rank = rules.ranks.iter().rfind(|r| r.xp <= xp);
-    let next_rank = rules.ranks.iter().find(|r| r.xp > xp);
-    let reached = || rules.milestones.iter().filter(|m| m.xp <= xp);
+fn attribute_total(rules: &Rules, choices: &Choices, id: &str) -> i64 {
+    rules
+        .attributes
+        .iter()
+        .find(|a| a.id == id)
+        .map(|a| a.base + points_spent(&choices.attributes, id))
+        .unwrap_or(0)
+}
 
+fn computed_stats(rules: &Rules, choices: &Choices, class: Option<&Class>) -> Vec<ComputedStat> {
+    let attribute = |id: &str| attribute_total(rules, choices, id);
     let combat = rules.combat.iter().map(|c| {
         let base = if c.base == "class" {
             class
@@ -332,7 +330,7 @@ fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
     });
     let skills = rules.skills.iter().map(|s| {
         let total = attribute(&s.attribute_id)
-            + spent(&choices.skills, &s.id)
+            + points_spent(&choices.skills, &s.id)
             + EQUIPMENT_BONUS.min(rules.skill_cap);
         (&s.id, &s.name, total, "skill")
     });
@@ -340,7 +338,7 @@ fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
         .attributes
         .iter()
         .map(|a| (&a.id, &a.name, attribute(&a.id), "attribute"));
-    let stats = combat
+    combat
         .chain(skills)
         .chain(attributes)
         .filter(|(_, name, _, _)| !name.is_empty())
@@ -350,8 +348,10 @@ fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
             modifier,
             kind,
         })
-        .collect();
+        .collect()
+}
 
+fn orphans(rules: &Rules, choices: &Choices, class_known: bool) -> Vec<String> {
     let mut orphans: Vec<String> = choices
         .attributes
         .iter()
@@ -364,17 +364,21 @@ fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
         )
         .map(|(id, _)| id.clone())
         .collect();
-    if !choices.class_id.is_empty() && class.is_none() {
+    if !choices.class_id.is_empty() && !class_known {
         orphans.push(choices.class_id.clone());
     }
     orphans.sort();
+    orphans
+}
 
+fn point_budgets(rules: &Rules, choices: &Choices, xp: i64) -> (Budget, Budget) {
+    let reached = || rules.milestones.iter().filter(|m| m.xp <= xp);
     let attribute_points = Budget {
         available: rules.attribute_points + reached().map(|m| m.attribute_points).sum::<i64>(),
         used: rules
             .attributes
             .iter()
-            .map(|a| spent(&choices.attributes, &a.id))
+            .map(|a| points_spent(&choices.attributes, &a.id))
             .sum(),
     };
     let skill_points = Budget {
@@ -382,9 +386,18 @@ fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
         used: rules
             .skills
             .iter()
-            .map(|s| spent(&choices.skills, &s.id))
+            .map(|s| points_spent(&choices.skills, &s.id))
             .sum(),
     };
+    (attribute_points, skill_points)
+}
+
+fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
+    let xp = xp.max(0);
+    let class = rules.classes.iter().find(|c| c.id == choices.class_id);
+    let role = class.and_then(|c| rules.roles.iter().find(|r| r.id == c.role_id));
+    let rank = rules.ranks.iter().rfind(|r| r.xp <= xp);
+    let (attribute_points, skill_points) = point_budgets(rules, choices, xp);
     let abilities = Budget {
         available: rank.map(|r| r.abilities).unwrap_or(0),
         used: choices.abilities,
@@ -393,17 +406,19 @@ fn compute(rules: &Rules, choices: &Choices, xp: i64) -> Computed {
     Computed {
         xp,
         rank: rank.cloned(),
-        next_rank: next_rank.cloned(),
+        next_rank: rules.ranks.iter().find(|r| r.xp > xp).cloned(),
         hp_max: match (&rules.hp_attribute, role) {
-            (Some(id), Some(role)) => Some((role.base_hp + attribute(id)).max(0)),
+            (Some(id), Some(role)) => {
+                Some((role.base_hp + attribute_total(rules, choices, id)).max(0))
+            }
             _ => None,
         },
         over_budget: attribute_points.exceeded() || skill_points.exceeded() || abilities.exceeded(),
         attribute_points,
         skill_points,
         abilities,
-        stats,
-        orphans,
+        stats: computed_stats(rules, choices, class),
+        orphans: orphans(rules, choices, class.is_some()),
     }
 }
 
@@ -414,23 +429,19 @@ pub struct Flattened {
     pub computed: Option<Computed>,
 }
 
-pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
-    let empty = Map::new();
-    let template_fields = template.as_object().unwrap_or(&empty);
-    let stored = sheet.as_object().unwrap_or(&empty);
-    let rules = Rules::from_template(template);
-    let computed = rules
-        .as_ref()
-        .map(|r| compute(r, &Choices::from_sheet(sheet), xp));
-    let mut out = stored.clone();
-
-    let computed_ids = rules.as_ref().map(Rules::computed_ids).unwrap_or_default();
+fn flat_stats(
+    template: &Map<String, Value>,
+    stored: &Map<String, Value>,
+    rules: Option<&Rules>,
+    computed: Option<&Computed>,
+) -> Vec<Value> {
+    let computed_ids = rules.map(Rules::computed_ids).unwrap_or_default();
     let mut stats: Vec<Value> = computed
-        .iter()
+        .into_iter()
         .flat_map(|c| &c.stats)
         .map(|s| json!({ "Id": s.id, "Name": s.name, "Modifier": s.modifier }))
         .collect();
-    for (id, def) in identified(template_fields, "StatDefinitions") {
+    for (id, def) in identified(template, "StatDefinitions") {
         let name = text(def.get("Name"));
         if name.is_empty() || computed_ids.contains(id) {
             continue;
@@ -441,11 +452,17 @@ pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
             .unwrap_or_else(|| int(def.get("DefaultValue")));
         stats.push(json!({ "Id": id, "Name": name, "Modifier": modifier }));
     }
-    out.insert("Stats".into(), Value::Array(stats));
+    stats
+}
 
-    let xp_counter = rules.as_ref().and_then(|r| r.xp_counter_id.as_deref());
+fn flat_counters(
+    template: &Map<String, Value>,
+    stored: &Map<String, Value>,
+    xp_counter: Option<&str>,
+    computed: Option<&Computed>,
+) -> Vec<Value> {
     let mut counters = Vec::new();
-    for (id, def) in identified(template_fields, "CounterDefinitions") {
+    for (id, def) in identified(template, "CounterDefinitions") {
         let name = text(def.get("Name"));
         if name.is_empty() {
             continue;
@@ -460,7 +477,7 @@ pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
         let (mut value, mut max) = current
             .map(|c| (int(c.get("Value")), int(c.get("Max"))))
             .unwrap_or((default_max, default_max));
-        if let (Some(c), true) = (&computed, xp_counter == Some(id)) {
+        if let (Some(c), true) = (computed, xp_counter == Some(id)) {
             value = c.xp;
             max =
                 c.xp.max(c.next_rank.as_ref().map(|r| r.xp).unwrap_or(c.xp))
@@ -482,6 +499,23 @@ pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
         }
         counters.push(Value::Object(row));
     }
+    counters
+}
+
+pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
+    let empty = Map::new();
+    let template_fields = template.as_object().unwrap_or(&empty);
+    let stored = sheet.as_object().unwrap_or(&empty);
+    let rules = Rules::from_template(template);
+    let computed = rules
+        .as_ref()
+        .map(|r| compute(r, &Choices::from_sheet(sheet), xp));
+    let xp_counter = rules.as_ref().and_then(|r| r.xp_counter_id.as_deref());
+    let mut out = stored.clone();
+
+    let stats = flat_stats(template_fields, stored, rules.as_ref(), computed.as_ref());
+    out.insert("Stats".into(), Value::Array(stats));
+    let counters = flat_counters(template_fields, stored, xp_counter, computed.as_ref());
     out.insert("Counters".into(), Value::Array(counters));
 
     if let Some(max) = computed.as_ref().and_then(|c| c.hp_max) {
@@ -543,6 +577,115 @@ fn clean_text(row: &mut Map<String, Value>, key: &str, uppercase: bool) {
     row.insert(key.into(), json!(value));
 }
 
+/// Réglages du bloc de règles, bornés. Renvoie vrai si les règles sont actives.
+fn clean_rule_settings(block: &mut Map<String, Value>) -> bool {
+    let enabled = block.get("Enabled") != Some(&Value::Bool(false));
+    block.insert("Enabled".into(), json!(enabled));
+    block.insert("Version".into(), json!(RULES_VERSION));
+    for key in ["AttributePoints", "SkillPoints", "SkillCap"] {
+        clean_int(block, key, Some(0));
+    }
+    if !matches!(block.get("Hp"), Some(Value::Object(_))) {
+        block.insert("Hp".into(), Value::Null);
+    }
+    if text(block.get("XpCounterId")).is_empty() {
+        block.insert("XpCounterId".into(), Value::Null);
+    }
+    enabled
+}
+
+fn clean_rule_row(list: &str, row: &mut Map<String, Value>) {
+    match list {
+        "Attributes" => {
+            clean_text(row, "Name", false);
+            clean_text(row, "Abbr", true);
+            clean_int(row, "Default", None);
+        }
+        "Combat" => {
+            clean_text(row, "Name", false);
+            clean_text(row, "Abbr", true);
+            clean_int(row, "Cap", Some(0));
+        }
+        "Skills" | "Classes" => clean_text(row, "Name", false),
+        "Roles" => {
+            clean_text(row, "Name", false);
+            clean_int(row, "BaseHp", Some(0));
+        }
+        "Ranks" => {
+            clean_text(row, "Name", false);
+            clean_int(row, "Xp", Some(0));
+            clean_int(row, "Abilities", Some(0));
+        }
+        _ => {
+            clean_int(row, "Xp", Some(0));
+            clean_int(row, "AttributePoints", Some(0));
+            clean_int(row, "SkillPoints", Some(0));
+        }
+    }
+}
+
+/// Sort une liste du bloc et la rend nettoyée. `seen` porte les identifiants déjà pris, toutes
+/// listes confondues.
+fn clean_rule_list(
+    block: &mut Map<String, Value>,
+    list: &'static str,
+    enabled: bool,
+    seen: &mut HashSet<String>,
+) -> Result<Vec<Value>, Rejection> {
+    let mut cleaned: Vec<Value> = Vec::new();
+    let items = match block.remove(list) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    for item in items {
+        let Value::Object(mut row) = item else {
+            continue;
+        };
+        if id_of(&row).is_none() {
+            row.insert("Id".into(), json!(new_id()));
+        }
+        if !seen.insert(id_of(&row).unwrap_or_default().to_string()) {
+            return Err(Rejection::at("duplicate_id", list, cleaned.len()));
+        }
+        clean_rule_row(list, &mut row);
+        if enabled && list != "Milestones" {
+            if text(row.get("Name")).is_empty() {
+                return Err(Rejection::at("missing_name", list, cleaned.len()));
+            }
+            if list == "Attributes" && text(row.get("Abbr")).is_empty() {
+                return Err(Rejection::at("missing_abbreviation", list, cleaned.len()));
+            }
+        }
+        cleaned.push(Value::Object(row));
+    }
+    if matches!(list, "Ranks" | "Milestones") {
+        cleaned.sort_by_key(|row| int(row.get("Xp")));
+    }
+    if enabled && list == "Ranks" && cleaned.is_empty() {
+        return Err(Rejection::new("missing_rank"));
+    }
+    Ok(cleaned)
+}
+
+/// Définitions de stats que les règles imposent : combat, compétences, puis attributs.
+fn rule_stat_definitions(block: &Map<String, Value>) -> Vec<Value> {
+    let mut definitions = Vec::new();
+    for (list, default_key) in [
+        ("Combat", None),
+        ("Skills", None),
+        ("Attributes", Some("Default")),
+    ] {
+        for (id, row) in identified(block, list) {
+            definitions.push(json!({
+                "Id": id,
+                "Name": text(row.get("Name")),
+                "DefaultValue": default_key.map_or(0, |key| int(row.get(key))),
+            }));
+        }
+    }
+    definitions
+}
+
 /// Met le modèle sous sa forme stockée : lignes identifiées, nombres bornés, rangs et paliers
 /// triés, et définitions de stats régénérées depuis les règles. Refuse un modèle dont les
 /// règles actives sont incomplètes.
@@ -560,98 +703,18 @@ pub fn normalize_template(template: &mut Value) -> Result<(), Rejection> {
         return Ok(());
     };
 
-    let enabled = block.get("Enabled") != Some(&Value::Bool(false));
-    block.insert("Enabled".into(), json!(enabled));
-    block.insert("Version".into(), json!(RULES_VERSION));
-    for key in ["AttributePoints", "SkillPoints", "SkillCap"] {
-        clean_int(block, key, Some(0));
-    }
-    if !matches!(block.get("Hp"), Some(Value::Object(_))) {
-        block.insert("Hp".into(), Value::Null);
-    }
-    if text(block.get("XpCounterId")).is_empty() {
-        block.insert("XpCounterId".into(), Value::Null);
-    }
-
+    let enabled = clean_rule_settings(block);
     let mut seen = HashSet::new();
     for list in RULE_LISTS {
-        let mut cleaned: Vec<Value> = Vec::new();
-        let items = match block.remove(list) {
-            Some(Value::Array(items)) => items,
-            _ => Vec::new(),
-        };
-        for item in items {
-            let Value::Object(mut row) = item else {
-                continue;
-            };
-            if id_of(&row).is_none() {
-                row.insert("Id".into(), json!(new_id()));
-            }
-            if !seen.insert(id_of(&row).unwrap_or_default().to_string()) {
-                return Err(Rejection::at("duplicate_id", list, cleaned.len()));
-            }
-            match list {
-                "Attributes" => {
-                    clean_text(&mut row, "Name", false);
-                    clean_text(&mut row, "Abbr", true);
-                    clean_int(&mut row, "Default", None);
-                }
-                "Combat" => {
-                    clean_text(&mut row, "Name", false);
-                    clean_text(&mut row, "Abbr", true);
-                    clean_int(&mut row, "Cap", Some(0));
-                }
-                "Skills" | "Classes" => clean_text(&mut row, "Name", false),
-                "Roles" => {
-                    clean_text(&mut row, "Name", false);
-                    clean_int(&mut row, "BaseHp", Some(0));
-                }
-                "Ranks" => {
-                    clean_text(&mut row, "Name", false);
-                    clean_int(&mut row, "Xp", Some(0));
-                    clean_int(&mut row, "Abilities", Some(0));
-                }
-                _ => {
-                    clean_int(&mut row, "Xp", Some(0));
-                    clean_int(&mut row, "AttributePoints", Some(0));
-                    clean_int(&mut row, "SkillPoints", Some(0));
-                }
-            }
-            if enabled && list != "Milestones" {
-                if text(row.get("Name")).is_empty() {
-                    return Err(Rejection::at("missing_name", list, cleaned.len()));
-                }
-                if list == "Attributes" && text(row.get("Abbr")).is_empty() {
-                    return Err(Rejection::at("missing_abbreviation", list, cleaned.len()));
-                }
-            }
-            cleaned.push(Value::Object(row));
-        }
-        if matches!(list, "Ranks" | "Milestones") {
-            cleaned.sort_by_key(|row| int(row.get("Xp")));
-        }
-        if enabled && list == "Ranks" && cleaned.is_empty() {
-            return Err(Rejection::new("missing_rank"));
-        }
+        let cleaned = clean_rule_list(block, list, enabled, &mut seen)?;
         block.insert(list.into(), Value::Array(cleaned));
     }
 
-    let mut definitions = Vec::new();
-    if enabled {
-        for (list, default_key) in [
-            ("Combat", None),
-            ("Skills", None),
-            ("Attributes", Some("Default")),
-        ] {
-            for (id, row) in identified(block, list) {
-                definitions.push(json!({
-                    "Id": id,
-                    "Name": text(row.get("Name")),
-                    "DefaultValue": default_key.map_or(0, |key| int(row.get(key))),
-                }));
-            }
-        }
-    }
+    let mut definitions = if enabled {
+        rule_stat_definitions(block)
+    } else {
+        Vec::new()
+    };
     let manual: Vec<Value> = identified(fields, "StatDefinitions")
         .filter(|(id, _)| !seen.contains(*id))
         .map(|(_, def)| Value::Object(def.clone()))

@@ -36,6 +36,13 @@ pub enum Refusal {
 
 pub type Outcome<T> = rusqlite::Result<Result<T, Refusal>>;
 
+/// Pose un champ sur une vue JSON. Sans effet si la vue n'est pas un objet.
+pub fn put(view: &mut Value, key: &str, value: Value) {
+    if let Value::Object(fields) = view {
+        fields.insert(key.to_owned(), value);
+    }
+}
+
 fn invalid(code: &'static str) -> Refusal {
     Refusal::Invalid(Rejection::new(code))
 }
@@ -125,7 +132,7 @@ fn stored_template(template: &mut Value) -> Result<String, Refusal> {
 
 fn stored_sheet(data: &mut Value, name: &str) -> Result<String, Refusal> {
     rules::normalize_sheet(data).map_err(Refusal::Invalid)?;
-    data["Name"] = json!(name);
+    put(data, "Name", json!(name));
     let raw = data.to_string();
     if raw.len() > MAX_DOCUMENT_SIZE {
         return Err(invalid("sheet_too_large"));
@@ -164,7 +171,7 @@ fn invite_view(invite: &store::Invite) -> Value {
 fn flattened(template: &Value, sheet: &store::Sheet) -> (Value, rules::Flattened) {
     let data = parse(&sheet.data);
     let mut flat = rules::flatten(template, &data, sheet.xp);
-    flat.sheet["Name"] = json!(sheet.name);
+    put(&mut flat.sheet, "Name", json!(sheet.name));
     (data, flat)
 }
 
@@ -181,8 +188,8 @@ fn sheet_view(template: &Value, sheet: &store::Sheet, full: bool) -> Value {
         "computed": flat.computed,
     });
     if full {
-        view["data"] = data;
-        view["sheet"] = flat.sheet;
+        put(&mut view, "data", data);
+        put(&mut view, "sheet", flat.sheet);
     }
     view
 }
@@ -192,8 +199,8 @@ pub fn list(conn: &Connection, actor: &str) -> rusqlite::Result<Value> {
         .iter()
         .map(|m| {
             let mut view = campaign_view(&m.campaign, m.role);
-            view["members"] = json!(m.members);
-            view["sheets"] = json!(m.sheets);
+            put(&mut view, "members", json!(m.members));
+            put(&mut view, "sheets", json!(m.sheets));
             view
         })
         .collect();
@@ -210,22 +217,25 @@ pub fn detail(conn: &Connection, actor: &str, campaign_id: &str) -> Outcome<Valu
     };
 
     let mut view = campaign_view(&access.campaign, access.role);
-    view["members"] = store::members(conn, campaign_id)?
+    let members = store::members(conn, campaign_id)?
         .iter()
         .map(|m| json!({ "account": m.account, "role": m.role, "joinedAt": m.joined_at }))
         .collect();
-    view["sheets"] = store::sheets(conn, campaign_id, visible)?
+    put(&mut view, "members", members);
+    let sheets = store::sheets(conn, campaign_id, visible)?
         .iter()
         .map(|s| sheet_view(&template, s, false))
         .collect();
+    put(&mut view, "sheets", sheets);
     if access.role.leads() {
-        view["invites"] = store::invites(conn, campaign_id)?
+        let invites = store::invites(conn, campaign_id)?
             .iter()
             .filter(|i| allows(access.role, Action::Invite(i.role)))
             .map(invite_view)
             .collect();
+        put(&mut view, "invites", invites);
     }
-    view["ruleset"] = template;
+    put(&mut view, "ruleset", template);
     Ok(Ok(view))
 }
 
@@ -712,6 +722,20 @@ mod tests {
     }
 
     /// Campagne de Keda, avec Roger en MJ et Iesha en joueuse.
+    fn eloise(conn: &Connection, campaign: &str) -> String {
+        id(&ok(create_sheet(conn, IESHA, campaign, "Éloïse", choices(3, 1))))
+    }
+
+    fn edit_as_owner(
+        conn: &Connection,
+        campaign: &str,
+        sheet_id: &str,
+        data: Value,
+        version: i64,
+    ) -> Outcome<Value> {
+        update_sheet(conn, IESHA, campaign, sheet_id, "Éloïse", data, version)
+    }
+
     fn table(conn: &Connection) -> String {
         let campaign = id(&ok(create(conn, KEDA, "Lys d'Or", "", Some(ruleset()))));
         for (account, role) in [(ROGER, Role::Gm), (IESHA, Role::Player)] {
@@ -980,154 +1004,50 @@ mod tests {
     fn ecritures_concurrentes_et_budget() {
         let conn = db();
         let campaign = table(&conn);
-        let sheet_id = id(&ok(create_sheet(
-            &conn,
-            IESHA,
-            &campaign,
-            "Éloïse",
-            choices(3, 1),
-        )));
+        let sheet_id = eloise(&conn, &campaign);
+        let edit = |actor: &str, data: Value, version: i64| {
+            update_sheet(&conn, actor, &campaign, &sheet_id, "Éloïse", data, version)
+        };
 
-        assert_eq!(
-            refused(update_sheet(
-                &conn,
-                IESHA,
-                &campaign,
-                &sheet_id,
-                "Éloïse",
-                choices(4, 1),
-                1
-            )),
-            invalid("over_budget")
-        );
-        let saved = ok(update_sheet(
-            &conn,
-            IESHA,
-            &campaign,
-            &sheet_id,
-            "Éloïse",
-            choices(2, 2),
-            1,
-        ));
+        assert_eq!(refused(edit(IESHA, choices(4, 1), 1)), invalid("over_budget"));
+        let saved = ok(edit(IESHA, choices(2, 2), 1));
         assert_eq!(saved["version"], 2);
         assert_eq!(saved["sheet"]["HpMax"], 9);
         assert_eq!(
-            refused(update_sheet(
-                &conn,
-                IESHA,
-                &campaign,
-                &sheet_id,
-                "Éloïse",
-                choices(1, 1),
-                1
-            )),
+            refused(edit(IESHA, choices(1, 1), 1)),
             Refusal::Conflict("version_conflict")
         );
 
-        let forced = ok(update_sheet(
-            &conn,
-            ROGER,
-            &campaign,
-            &sheet_id,
-            "Éloïse",
-            choices(6, 2),
-            2,
-        ));
+        let forced = ok(edit(ROGER, choices(6, 2), 2));
         assert_eq!(forced["computed"]["overBudget"], true);
-        let eased = ok(update_sheet(
-            &conn,
-            IESHA,
-            &campaign,
-            &sheet_id,
-            "Éloïse",
-            choices(5, 2),
-            3,
-        ));
+        let eased = ok(edit(IESHA, choices(5, 2), 3));
         assert_eq!(eased["computed"]["overBudget"], true);
-        assert_eq!(
-            refused(update_sheet(
-                &conn,
-                IESHA,
-                &campaign,
-                &sheet_id,
-                "Éloïse",
-                choices(5, 3),
-                4
-            )),
-            invalid("over_budget")
-        );
+        assert_eq!(refused(edit(IESHA, choices(5, 3), 4)), invalid("over_budget"));
 
         let mut negative = choices(1, 1);
         negative["Ashfall"]["Attributes"]["a0000001"] = json!(-2);
-        assert_eq!(
-            refused(update_sheet(
-                &conn, IESHA, &campaign, &sheet_id, "Éloïse", negative, 4
-            )),
-            invalid("invalid_allocation")
-        );
+        assert_eq!(refused(edit(IESHA, negative, 4)), invalid("invalid_allocation"));
     }
 
     #[test]
     fn experience_en_registre() {
         let conn = db();
         let campaign = table(&conn);
-        let sheet_id = id(&ok(create_sheet(
-            &conn,
-            IESHA,
-            &campaign,
-            "Éloïse",
-            choices(3, 1),
-        )));
+        let sheet_id = eloise(&conn, &campaign);
+        let grant = |actor: &str, delta: i64, reason: &str, key: &str| {
+            grant_xp(&conn, actor, &campaign, &sheet_id, delta, reason, key)
+        };
 
-        assert_eq!(
-            refused(grant_xp(&conn, IESHA, &campaign, &sheet_id, 50, "", "k1")),
-            Refusal::Forbidden
-        );
-        assert_eq!(
-            refused(grant_xp(&conn, ROGER, &campaign, &sheet_id, 0, "", "k1")),
-            invalid("invalid_grant")
-        );
-        assert_eq!(
-            refused(grant_xp(&conn, ROGER, &campaign, &sheet_id, 5, "", " ")),
-            invalid("invalid_grant")
-        );
-        assert_eq!(
-            refused(grant_xp(&conn, ROGER, &campaign, &sheet_id, -1, "", "k0")),
-            invalid("xp_below_zero")
-        );
+        assert_eq!(refused(grant(IESHA, 50, "", "k1")), Refusal::Forbidden);
+        assert_eq!(refused(grant(ROGER, 0, "", "k1")), invalid("invalid_grant"));
+        assert_eq!(refused(grant(ROGER, 5, "", " ")), invalid("invalid_grant"));
+        assert_eq!(refused(grant(ROGER, -1, "", "k0")), invalid("xp_below_zero"));
 
-        let granted = ok(grant_xp(
-            &conn,
-            ROGER,
-            &campaign,
-            &sheet_id,
-            12,
-            " Siège de Dalamud ",
-            "k1",
-        ));
+        let granted = ok(grant(ROGER, 12, " Siège de Dalamud ", "k1"));
         assert_eq!(granted, json!({ "xp": 12, "duplicate": false }));
-        let replayed = ok(grant_xp(
-            &conn,
-            ROGER,
-            &campaign,
-            &sheet_id,
-            12,
-            "Siège de Dalamud",
-            "k1",
-        ));
+        let replayed = ok(grant(ROGER, 12, "Siège de Dalamud", "k1"));
         assert_eq!(replayed, json!({ "xp": 12, "duplicate": true }));
-        assert_eq!(
-            ok(grant_xp(
-                &conn,
-                KEDA,
-                &campaign,
-                &sheet_id,
-                -2,
-                "Correction",
-                "k2"
-            ))["xp"],
-            10
-        );
+        assert_eq!(ok(grant(KEDA, -2, "Correction", "k2"))["xp"], 10);
 
         let log = ok(xp_log(&conn, IESHA, &campaign, &sheet_id));
         assert_eq!(log["xp"], 10);
@@ -1145,15 +1065,7 @@ mod tests {
             json!({ "available": 6, "used": 4 })
         );
         assert_eq!(seen["sheet"]["Counters"][0]["Value"], 10);
-        ok(update_sheet(
-            &conn,
-            IESHA,
-            &campaign,
-            &sheet_id,
-            "Éloïse",
-            choices(4, 2),
-            1,
-        ));
+        ok(edit_as_owner(&conn, &campaign, &sheet_id, choices(4, 2), 1));
     }
 
     #[test]

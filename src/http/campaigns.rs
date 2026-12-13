@@ -447,7 +447,7 @@ async fn plugin_sheets(State(state): State<AppState>, headers: HeaderMap) -> Res
             None => return internal().into_response(),
         },
     };
-    view["linked"] = json!(is_linked);
+    ops::put(&mut view, "linked", json!(is_linked));
 
     let body = view.to_string();
     let etag = format!("\"{:x}\"", Sha256::digest(body.as_bytes()));
