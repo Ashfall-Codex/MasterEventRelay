@@ -9,8 +9,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::accounts::now_ms;
+use crate::accounts::{is_valid_account_id, now_ms};
 use crate::campaigns::access::{account_id, Role};
+use crate::campaigns::model::Follow;
 use crate::campaigns::ops::{self, Outcome, Preview, Refusal};
 use crate::campaigns::store;
 use crate::http::cloud::{extract_token_hash, unauthorized};
@@ -75,12 +76,37 @@ fn done(outcome: Outcome<()>) -> Outcome<Value> {
     outcome.map(|result| result.map(|()| json!({ "ok": true })))
 }
 
+/// Modèle du coffre à suivre. Le compte du plugin vient de Connect, qui a vérifié qu'il
+/// appartient au compte de la session.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateBody {
+    me_account: String,
+    document_id: String,
+}
+
+impl TemplateBody {
+    fn into_follow(self) -> Result<Follow, Reply> {
+        let well_formed = is_valid_account_id(&self.me_account)
+            && !self.document_id.is_empty()
+            && self.document_id.len() <= 64;
+        if !well_formed {
+            return Err(bad_request("invalid_template"));
+        }
+        Ok(Follow {
+            account: self.me_account,
+            document: self.document_id,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct CampaignBody {
     name: String,
     #[serde(default)]
     description: String,
     ruleset: Option<Value>,
+    template: Option<TemplateBody>,
     #[serde(default)]
     version: i64,
 }
@@ -149,8 +175,12 @@ async fn create(
     headers: HeaderMap,
     Json(body): Json<CampaignBody>,
 ) -> Reply {
+    let model = match body.template.map(TemplateBody::into_follow).transpose() {
+        Ok(model) => model,
+        Err(e) => return e,
+    };
     run(&state, &headers, move |conn, actor| {
-        ops::create(conn, actor, &body.name, &body.description, body.ruleset)
+        ops::create(conn, actor, &body.name, &body.description, body.ruleset, model)
     })
     .await
 }
@@ -225,6 +255,76 @@ async fn set_ruleset(
 ) -> Reply {
     run(&state, &headers, move |conn, actor| {
         ops::set_ruleset(conn, actor, &id, body.ruleset, body.version)
+    })
+    .await
+}
+
+async fn set_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TemplateBody>,
+) -> Reply {
+    let model = match body.into_follow() {
+        Ok(model) => model,
+        Err(e) => return e,
+    };
+    run(&state, &headers, move |conn, actor| {
+        ops::set_template(conn, actor, &id, &model)
+    })
+    .await
+}
+
+async fn unfollow_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    run(&state, &headers, move |conn, actor| {
+        ops::unfollow_template(conn, actor, &id)
+    })
+    .await
+}
+
+async fn model_players(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    run(&state, &headers, move |conn, actor| {
+        ops::model_players(conn, actor, &id)
+    })
+    .await
+}
+
+async fn invite_player(
+    State(state): State<AppState>,
+    Path((id, target)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Reply {
+    let Some(target) = account_id(&target) else {
+        return not_found();
+    };
+    run(&state, &headers, move |conn, actor| {
+        ops::invite_player(conn, actor, &id, &target)
+    })
+    .await
+}
+
+async fn invitations(State(state): State<AppState>, headers: HeaderMap) -> Reply {
+    run(&state, &headers, |conn, actor| {
+        ops::invitations(conn, actor).map(Ok)
+    })
+    .await
+}
+
+async fn decline(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    run(&state, &headers, move |conn, actor| {
+        done(ops::decline(conn, actor, &code))
     })
     .await
 }
@@ -473,11 +573,25 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/connect/campaigns", get(list).post(create))
         .route("/api/connect/campaigns/join", post(join))
+        .route("/api/connect/campaigns/invitations", get(invitations))
+        .route(
+            "/api/connect/campaigns/invitations/{code}",
+            delete(decline),
+        )
         .route(
             "/api/connect/campaigns/{id}",
             get(detail).put(update).delete(archive),
         )
         .route("/api/connect/campaigns/{id}/ruleset", put(set_ruleset))
+        .route(
+            "/api/connect/campaigns/{id}/template",
+            put(set_template).delete(unfollow_template),
+        )
+        .route("/api/connect/campaigns/{id}/players", get(model_players))
+        .route(
+            "/api/connect/campaigns/{id}/players/{account}/invite",
+            post(invite_player),
+        )
         .route("/api/connect/campaigns/{id}/invites", post(create_invite))
         .route(
             "/api/connect/campaigns/{id}/invites/{code}",

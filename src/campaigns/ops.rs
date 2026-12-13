@@ -2,6 +2,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::access::{allows, Action, Role};
+use super::model::{self, Follow};
 use super::rules::{self, Rejection};
 use super::store::{self, XpWrite};
 use crate::accounts::MAX_DOCUMENT_SIZE;
@@ -20,10 +21,6 @@ const MAX_XP_DELTA: i64 = 100_000;
 const MAX_XP_TOTAL: i64 = 1_000_000;
 const XP_LOG_LIMIT: i64 = 200;
 const HOUR_MS: i64 = 3_600_000;
-
-/// Champs qui n'ont de sens que dans le coffre d'un MJ : un modèle copié dans une campagne
-/// n'est plus l'abonnement ni la publication de personne.
-const VAULT_ONLY_FIELDS: [&str; 3] = ["IsSubscription", "SourceCode", "SourceVersion"];
 
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
@@ -73,10 +70,11 @@ fn enter(conn: &Connection, actor: &str, campaign_id: &str, action: Action) -> O
     let Some(role) = store::role_of(conn, campaign_id, actor)? else {
         return Ok(Err(Refusal::NotFound));
     };
-    let Some(campaign) = store::campaign(conn, campaign_id)? else {
+    let Some(mut campaign) = store::campaign(conn, campaign_id)? else {
         return Ok(Err(Refusal::NotFound));
     };
     require!(allows(role, action), Refusal::Forbidden);
+    model::refresh(conn, &mut campaign)?;
     Ok(Ok(Access { campaign, role }))
 }
 
@@ -117,17 +115,7 @@ fn clean_description(description: &str) -> Result<String, Refusal> {
 }
 
 fn stored_template(template: &mut Value) -> Result<String, Refusal> {
-    rules::normalize_template(template).map_err(Refusal::Invalid)?;
-    if let Some(fields) = template.as_object_mut() {
-        for field in VAULT_ONLY_FIELDS {
-            fields.remove(field);
-        }
-    }
-    let raw = template.to_string();
-    if raw.len() > MAX_DOCUMENT_SIZE {
-        return Err(invalid("ruleset_too_large"));
-    }
-    Ok(raw)
+    model::stored_template(template).map_err(Refusal::Invalid)
 }
 
 fn stored_sheet(data: &mut Value, name: &str) -> Result<String, Refusal> {
@@ -157,6 +145,24 @@ fn campaign_view(campaign: &store::Campaign, role: Role) -> Value {
     })
 }
 
+/// Le modèle que suit la campagne. Seul celui qui l'a choisi reçoit de quoi l'ouvrir dans
+/// son coffre.
+fn model_view(campaign: &store::Campaign, actor: &str) -> Value {
+    let Some(followed) = &campaign.followed else {
+        return Value::Null;
+    };
+    let mine = followed.chosen_by == actor;
+    let mut view = json!({
+        "name": followed.name,
+        "chosenBy": followed.chosen_by,
+        "mine": mine,
+    });
+    if mine {
+        put(&mut view, "documentId", json!(followed.document));
+    }
+    view
+}
+
 fn invite_view(invite: &store::Invite) -> Value {
     json!({
         "code": invite.code,
@@ -165,6 +171,7 @@ fn invite_view(invite: &store::Invite) -> Value {
         "expiresAt": invite.expires_at,
         "maxUses": invite.max_uses,
         "uses": invite.uses,
+        "account": invite.account,
     })
 }
 
@@ -235,16 +242,19 @@ pub fn detail(conn: &Connection, actor: &str, campaign_id: &str) -> Outcome<Valu
             .collect();
         put(&mut view, "invites", invites);
     }
+    put(&mut view, "template", model_view(&access.campaign, actor));
     put(&mut view, "ruleset", template);
     Ok(Ok(view))
 }
 
+/// `model` : modèle du coffre à suivre dès la création. Sans lui, `ruleset` est recopié tel quel.
 pub fn create(
     conn: &Connection,
     actor: &str,
     name: &str,
     description: &str,
     ruleset: Option<Value>,
+    model: Option<Follow>,
 ) -> Outcome<Value> {
     let name = check!(clean_name(name));
     let description = check!(clean_description(description));
@@ -257,6 +267,9 @@ pub fn create(
 
     let tx = conn.unchecked_transaction()?;
     let id = store::insert_campaign(&tx, actor, &name, &description, &raw)?;
+    if let Some(model) = model {
+        check!(model::follow(&tx, &id, actor, &model)?.map_err(Refusal::Invalid));
+    }
     tx.commit()?;
     detail(conn, actor, &id)
 }
@@ -294,13 +307,53 @@ pub fn set_ruleset(
     mut ruleset: Value,
     version: i64,
 ) -> Outcome<Value> {
-    check!(enter(conn, actor, campaign_id, Action::EditRuleset)?);
+    let access = check!(enter(conn, actor, campaign_id, Action::EditRuleset)?);
+    require!(
+        access.campaign.followed.is_none(),
+        Refusal::Conflict("template_followed")
+    );
     let raw = check!(stored_template(&mut ruleset));
     require!(
         store::update_ruleset(conn, campaign_id, &raw, version)?,
         Refusal::Conflict("version_conflict")
     );
     detail(conn, actor, campaign_id)
+}
+
+/// `model` vient d'un coffre dont Connect a vérifié qu'il appartient à `actor`.
+pub fn set_template(conn: &Connection, actor: &str, campaign_id: &str, model: &Follow) -> Outcome<Value> {
+    check!(enter(conn, actor, campaign_id, Action::EditRuleset)?);
+    check!(model::follow(conn, campaign_id, actor, model)?.map_err(Refusal::Invalid));
+    detail(conn, actor, campaign_id)
+}
+
+pub fn unfollow_template(conn: &Connection, actor: &str, campaign_id: &str) -> Outcome<Value> {
+    check!(enter(conn, actor, campaign_id, Action::EditRuleset)?);
+    model::unfollow(conn, campaign_id)?;
+    detail(conn, actor, campaign_id)
+}
+
+/// Les joueurs qui utilisent le modèle suivi, réservés à celui qui l'a choisi : ce sont les
+/// abonnés à son code de partage. Les comptes du plugin sortent tels quels, Connect les
+/// traduit en comptes Ashfall et ne les montre jamais au navigateur.
+pub fn model_players(conn: &Connection, actor: &str, campaign_id: &str) -> Outcome<Value> {
+    let access = check!(enter(conn, actor, campaign_id, Action::EditRuleset)?);
+    let Some(followed) = access.campaign.followed.as_ref() else {
+        return Ok(Err(Refusal::Forbidden));
+    };
+    require!(followed.chosen_by == actor, Refusal::Forbidden);
+    let Some(code) = model::share_code(conn, followed)? else {
+        return Ok(Ok(
+            json!({ "model": followed.name, "shared": false, "players": [] }),
+        ));
+    };
+    let players: Vec<Value> = model::players(conn, &code, &followed.account)?
+        .iter()
+        .map(|p| json!({ "meAccount": p.me_account, "sheets": p.sheets }))
+        .collect();
+    Ok(Ok(
+        json!({ "model": followed.name, "shared": true, "players": players }),
+    ))
 }
 
 pub fn create_invite(
@@ -316,12 +369,64 @@ pub fn create_invite(
         (1..=MAX_INVITE_USES).contains(&max_uses) && (1..=MAX_INVITE_HOURS).contains(&hours),
         invalid("invalid_invite")
     );
-    require!(
-        store::invites(conn, campaign_id)?.len() < MAX_ACTIVE_INVITES,
-        invalid("too_many_invites")
-    );
-    let invite = store::insert_invite(conn, campaign_id, role, actor, max_uses, hours * HOUR_MS)?;
+    let codes = store::invites(conn, campaign_id)?
+        .iter()
+        .filter(|i| i.account.is_none())
+        .count();
+    require!(codes < MAX_ACTIVE_INVITES, invalid("too_many_invites"));
+    let invite = store::insert_invite(conn, campaign_id, role, actor, max_uses, hours * HOUR_MS, None)?;
     Ok(Ok(invite_view(&invite)))
+}
+
+/// Invitation à un seul compte, valable trente jours. Le redemander rend celle qui attend.
+pub fn invite_player(conn: &Connection, actor: &str, campaign_id: &str, target: &str) -> Outcome<Value> {
+    check!(enter(conn, actor, campaign_id, Action::Invite(Role::Player))?);
+    require!(
+        store::role_of(conn, campaign_id, target)?.is_none(),
+        Refusal::Conflict("already_member")
+    );
+    let pending = store::invites(conn, campaign_id)?;
+    if let Some(invite) = pending.iter().find(|i| i.account.as_deref() == Some(target)) {
+        return Ok(Ok(invite_view(invite)));
+    }
+    let personal = pending.iter().filter(|i| i.account.is_some()).count();
+    require!(personal < MAX_MEMBERS, invalid("too_many_invites"));
+    let lifetime = MAX_INVITE_HOURS * HOUR_MS;
+    let invite = store::insert_invite(conn, campaign_id, Role::Player, actor, 1, lifetime, Some(target))?;
+    Ok(Ok(invite_view(&invite)))
+}
+
+/// Invitations qui attendent la réponse de ce compte.
+pub fn invitations(conn: &Connection, actor: &str) -> rusqlite::Result<Value> {
+    let invitations: Vec<Value> = store::invites_for(conn, actor)?
+        .iter()
+        .map(|(invite, campaign_name)| {
+            json!({
+                "code": invite.code,
+                "campaign": { "id": invite.campaign_id, "name": campaign_name },
+                "role": invite.role,
+                "invitedBy": invite.created_by,
+                "createdAt": invite.created_at,
+                "expiresAt": invite.expires_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "invitations": invitations }))
+}
+
+fn clean_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+pub fn decline(conn: &Connection, actor: &str, code: &str) -> Outcome<()> {
+    require!(
+        store::delete_invite_for(conn, &clean_code(code), actor)?,
+        Refusal::NotFound
+    );
+    Ok(Ok(()))
 }
 
 pub fn revoke_invite(conn: &Connection, actor: &str, campaign_id: &str, code: &str) -> Outcome<()> {
@@ -348,14 +453,14 @@ pub fn revoke_invite(conn: &Connection, actor: &str, campaign_id: &str, code: &s
 /// Rejoindre deux fois avec le même code ne consomme qu'une place : un membre retrouve
 /// simplement sa campagne.
 pub fn join(conn: &Connection, actor: &str, code: &str) -> Outcome<Value> {
-    let code: String = code
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let code = clean_code(code);
     let Some(invite) = store::invite(conn, &code)? else {
         return Ok(Err(Refusal::NotFound));
     };
+    require!(
+        invite.account.as_deref().is_none_or(|target| target == actor),
+        Refusal::NotFound
+    );
     let campaign_id = invite.campaign_id;
     require!(
         store::campaign(conn, &campaign_id)?.is_some(),
@@ -395,7 +500,12 @@ pub fn set_role(
         role == Role::Owner || keeps_an_owner(conn, campaign_id, current)?,
         Refusal::Conflict("last_owner")
     );
-    store::set_role(conn, campaign_id, target, role)?;
+    let tx = conn.unchecked_transaction()?;
+    store::set_role(&tx, campaign_id, target, role)?;
+    if !role.leads() {
+        model::unfollow_if_chosen_by(&tx, campaign_id, target)?;
+    }
+    tx.commit()?;
     detail(conn, actor, campaign_id)
 }
 
@@ -421,7 +531,10 @@ pub fn remove_member(
         keeps_an_owner(conn, campaign_id, current)?,
         Refusal::Conflict("last_owner")
     );
-    store::remove_member(conn, campaign_id, target)?;
+    let tx = conn.unchecked_transaction()?;
+    store::remove_member(&tx, campaign_id, target)?;
+    model::unfollow_if_chosen_by(&tx, campaign_id, target)?;
+    tx.commit()?;
     Ok(Ok(()))
 }
 
@@ -624,7 +737,8 @@ pub fn preview(
 /// déjà calculées, au format qu'il sait lire.
 pub fn for_plugin(conn: &Connection, account: &str) -> rusqlite::Result<Value> {
     let mut campaigns = Vec::new();
-    for membership in store::memberships(conn, account)? {
+    for mut membership in store::memberships(conn, account)? {
+        model::refresh(conn, &mut membership.campaign)?;
         let campaign = &membership.campaign;
         let template = parse(&campaign.ruleset);
         let sheets: Vec<Value> = store::sheets(conn, &campaign.id, Some(account))?
@@ -654,6 +768,7 @@ pub fn for_plugin(conn: &Connection, account: &str) -> rusqlite::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     const KEDA: &str = "11111111-1111-1111-1111-111111111111";
     const ROGER: &str = "22222222-2222-2222-2222-222222222222";
@@ -662,10 +777,56 @@ mod tests {
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
         crate::accounts::init_schema(&conn).unwrap();
         store::init_schema(&conn).unwrap();
         store::init_schema(&conn).unwrap();
         conn
+    }
+
+    const KEDA_VAULT: &str = "ME-KEDA0001";
+    const ROGER_VAULT: &str = "ME-ROGER001";
+    const IESHA_VAULT: &str = "ME-IESHA001";
+    const VEEN_VAULT: &str = "ME-VEEN0001";
+
+    /// Coffre du plugin. Son jeton est réduit à un octet répété.
+    fn vault(conn: &Connection, account: &str, token: u8) {
+        conn.execute(
+            "INSERT INTO me_account (id, token_hash, created_at, last_seen_at) VALUES (?1, ?2, 0, 0)",
+            params![account, vec![token; 32]],
+        )
+        .unwrap();
+    }
+
+    fn document(conn: &Connection, account: &str, doc: (&str, &str, &str), data: &Value, version: i64) {
+        let (id, kind, name) = doc;
+        conn.execute(
+            "INSERT OR REPLACE INTO me_document (id, account_id, kind, name, data, version, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![id, account, kind, name, data.to_string(), version],
+        )
+        .unwrap();
+    }
+
+    /// Lys d'Or tel que le porte le coffre de son auteur, publié sous le code 7Y86DH.
+    fn authored(attribute_points: i64) -> Value {
+        let mut template = ruleset();
+        put(&mut template, "IsSubscription", json!(false));
+        if let Some(ashfall) = template.get_mut("Ashfall") {
+            put(ashfall, "AttributePoints", json!(attribute_points));
+        }
+        template
+    }
+
+    fn follow_doc(account: &str, document: &str) -> Follow {
+        Follow {
+            account: account.to_string(),
+            document: document.to_string(),
+        }
+    }
+
+    fn ruleset_of(conn: &Connection, actor: &str, campaign: &str) -> Value {
+        ok(detail(conn, actor, campaign))["ruleset"].clone()
     }
 
     fn ruleset() -> Value {
@@ -737,7 +898,7 @@ mod tests {
     }
 
     fn table(conn: &Connection) -> String {
-        let campaign = id(&ok(create(conn, KEDA, "Lys d'Or", "", Some(ruleset()))));
+        let campaign = id(&ok(create(conn, KEDA, "Lys d'Or", "", Some(ruleset()), None)));
         for (account, role) in [(ROGER, Role::Gm), (IESHA, Role::Player)] {
             let invite = ok(create_invite(conn, KEDA, &campaign, role, 1, 24));
             ok(join(conn, account, invite["code"].as_str().unwrap()));
@@ -754,6 +915,7 @@ mod tests {
             "  Lys d'Or ",
             " Compagnie ",
             Some(ruleset()),
+            None,
         ));
         let campaign = id(&created);
         assert_eq!(created["name"], "Lys d'Or");
@@ -775,20 +937,20 @@ mod tests {
         assert_eq!(refused(detail(&conn, ROGER, &campaign)), Refusal::NotFound);
         assert_eq!(refused(detail(&conn, KEDA, "inconnue")), Refusal::NotFound);
 
-        let bare = ok(create(&conn, KEDA, "Sans modèle", "", None));
+        let bare = ok(create(&conn, KEDA, "Sans modèle", "", None, None));
         assert_eq!(bare["ruleset"]["Name"], "Sans modèle");
         assert_eq!(
-            refused(create(&conn, KEDA, " ", "", None)),
+            refused(create(&conn, KEDA, " ", "", None, None)),
             invalid("invalid_name")
         );
         for n in 0..3 {
-            ok(create(&conn, KEDA, &format!("Campagne {n}"), "", None));
+            ok(create(&conn, KEDA, &format!("Campagne {n}"), "", None, None));
         }
         assert_eq!(
-            refused(create(&conn, KEDA, "De trop", "", None)),
+            refused(create(&conn, KEDA, "De trop", "", None, None)),
             invalid("too_many_campaigns")
         );
-        ok(create(&conn, ROGER, "Celle de Roger", "", None));
+        ok(create(&conn, ROGER, "Celle de Roger", "", None, None));
     }
 
     #[test]
@@ -1207,7 +1369,7 @@ mod tests {
             for_plugin(&conn, IESHA).unwrap(),
             json!({ "campaigns": [] })
         );
-        ok(create(&conn, KEDA, "Lys d'Or", "", None));
+        ok(create(&conn, KEDA, "Lys d'Or", "", None, None));
     }
 
     #[test]
@@ -1236,5 +1398,181 @@ mod tests {
             refused(update(&conn, KEDA, &campaign, "x", &"y".repeat(2001), 2)),
             invalid("invalid_description")
         );
+    }
+
+    #[test]
+    fn modele_suivi_en_direct() {
+        let conn = db();
+        vault(&conn, KEDA_VAULT, 1);
+        document(&conn, KEDA_VAULT, ("t1", "template", "Lys d'Or"), &authored(4), 1);
+        let created = ok(create(
+            &conn,
+            KEDA,
+            "Acte III",
+            "",
+            None,
+            Some(follow_doc(KEDA_VAULT, "t1")),
+        ));
+        let campaign = id(&created);
+        assert_eq!(created["template"]["name"], "Lys d'Or");
+        assert_eq!(created["template"]["mine"], true);
+        assert_eq!(created["template"]["documentId"], "t1");
+        assert_eq!(created["ruleset"]["Name"], "Lys d'Or");
+        assert!(created["ruleset"].get("SourceCode").is_none());
+        let version = created["rulesetVersion"].as_i64().unwrap();
+
+        let invite = ok(create_invite(&conn, KEDA, &campaign, Role::Gm, 1, 24));
+        ok(join(&conn, ROGER, invite["code"].as_str().unwrap()));
+        let seen = ok(detail(&conn, ROGER, &campaign));
+        assert_eq!(seen["template"]["mine"], false);
+        assert!(seen["template"].get("documentId").is_none());
+
+        document(&conn, KEDA_VAULT, ("t1", "template", "Lys d'Or"), &authored(6), 2);
+        let seen = ok(detail(&conn, ROGER, &campaign));
+        assert_eq!(seen["ruleset"]["Ashfall"]["AttributePoints"], 6);
+        assert_eq!(seen["rulesetVersion"], version + 1);
+        assert_eq!(ok(detail(&conn, ROGER, &campaign))["rulesetVersion"], version + 1);
+
+        assert_eq!(
+            refused(set_ruleset(&conn, KEDA, &campaign, ruleset(), version + 1)),
+            Refusal::Conflict("template_followed")
+        );
+        assert_eq!(
+            refused(set_template(&conn, KEDA, &campaign, &follow_doc(KEDA_VAULT, "absent"))),
+            Refusal::Invalid(Rejection::new("unknown_template"))
+        );
+        let other = ok(create_invite(&conn, KEDA, &campaign, Role::Player, 1, 24));
+        ok(join(&conn, IESHA, other["code"].as_str().unwrap()));
+        assert_eq!(
+            refused(set_template(&conn, IESHA, &campaign, &follow_doc(KEDA_VAULT, "t1"))),
+            Refusal::Forbidden
+        );
+
+        conn.execute("UPDATE me_document SET deleted_at = 1 WHERE id = 't1'", [])
+            .unwrap();
+        let frozen = ok(detail(&conn, KEDA, &campaign));
+        assert!(frozen["template"].is_null());
+        assert_eq!(frozen["ruleset"]["Ashfall"]["AttributePoints"], 6);
+        assert!(ok(set_ruleset(&conn, KEDA, &campaign, ruleset(), version + 1))["template"].is_null());
+    }
+
+    #[test]
+    fn lien_rompu_quand_le_choix_part() {
+        let conn = db();
+        let campaign = table(&conn);
+        vault(&conn, ROGER_VAULT, 2);
+        document(&conn, ROGER_VAULT, ("t2", "template", "Lys d'Or"), &authored(5), 3);
+        let roger_model = follow_doc(ROGER_VAULT, "t2");
+
+        ok(set_template(&conn, ROGER, &campaign, &roger_model));
+        assert_eq!(ok(detail(&conn, KEDA, &campaign))["template"]["chosenBy"], ROGER);
+        ok(set_role(&conn, KEDA, &campaign, ROGER, Role::Player));
+        let frozen = ok(detail(&conn, KEDA, &campaign));
+        assert!(frozen["template"].is_null());
+        assert_eq!(frozen["ruleset"]["Ashfall"]["AttributePoints"], 5);
+
+        ok(set_role(&conn, KEDA, &campaign, ROGER, Role::Gm));
+        ok(set_template(&conn, ROGER, &campaign, &roger_model));
+        ok(remove_member(&conn, ROGER, &campaign, ROGER));
+        assert!(ok(detail(&conn, KEDA, &campaign))["template"].is_null());
+
+        ok(set_template(&conn, KEDA, &campaign, &roger_model));
+        ok(remove_member(&conn, KEDA, &campaign, IESHA));
+        assert!(!ok(detail(&conn, KEDA, &campaign))["template"].is_null());
+        let unfollowed = ok(unfollow_template(&conn, KEDA, &campaign));
+        assert!(unfollowed["template"].is_null());
+        assert_eq!(unfollowed["ruleset"]["Ashfall"]["AttributePoints"], 5);
+        assert_eq!(ruleset_of(&conn, KEDA, &campaign)["Name"], "Lys d'Or");
+    }
+
+    #[test]
+    fn joueurs_du_modele() {
+        let conn = db();
+        let campaign = table(&conn);
+        for (account, token) in [(KEDA_VAULT, 1), (IESHA_VAULT, 3), (VEEN_VAULT, 4), (ROGER_VAULT, 2)] {
+            vault(&conn, account, token);
+        }
+        conn.execute(
+            "INSERT INTO templates (code, data, created_at, permanent, version, creator_token_hash)
+             VALUES ('7Y86DH', '{}', 0, 1, 1, ?1)",
+            params![vec![1u8; 32]],
+        )
+        .unwrap();
+        document(&conn, KEDA_VAULT, ("t1", "template", "Lys d'Or"), &authored(4), 1);
+        document(&conn, KEDA_VAULT, ("t9", "template", "Brouillon"), &json!({ "Name": "Brouillon" }), 1);
+        for (account, sheet) in [(IESHA_VAULT, Some("Éloïse")), (VEEN_VAULT, None)] {
+            let (template_id, sheet_id) = ([account, "-t"].concat(), [account, "-s"].concat());
+            document(&conn, account, (&template_id, "template", "Lys d'Or"), &ruleset(), 1);
+            if let Some(name) = sheet {
+                let data = json!({ "Name": name, "TemplateName": "Lys d'Or" });
+                document(&conn, account, (&sheet_id, "sheet", name), &data, 1);
+            }
+        }
+        let elsewhere = json!({ "Name": "Ailleurs", "TemplateName": "Autre" });
+        document(&conn, IESHA_VAULT, ("i-s2", "sheet", "Ailleurs"), &elsewhere, 1);
+        document(&conn, ROGER_VAULT, ("r-t", "template", "Lys d'Or"), &authored(4), 1);
+
+        ok(set_template(&conn, KEDA, &campaign, &follow_doc(KEDA_VAULT, "t1")));
+        let found = ok(model_players(&conn, KEDA, &campaign));
+        assert_eq!(found["shared"], true);
+        assert_eq!(found["model"], "Lys d'Or");
+        assert_eq!(
+            found["players"],
+            json!([
+                { "meAccount": IESHA_VAULT, "sheets": ["Éloïse"] },
+                { "meAccount": VEEN_VAULT, "sheets": [] },
+            ])
+        );
+        assert_eq!(refused(model_players(&conn, ROGER, &campaign)), Refusal::Forbidden);
+        assert_eq!(refused(model_players(&conn, IESHA, &campaign)), Refusal::Forbidden);
+
+        ok(set_template(&conn, KEDA, &campaign, &follow_doc(KEDA_VAULT, "t9")));
+        assert_eq!(ok(model_players(&conn, KEDA, &campaign))["shared"], false);
+        ok(set_template(&conn, ROGER, &campaign, &follow_doc(ROGER_VAULT, "r-t")));
+        assert_eq!(ok(model_players(&conn, ROGER, &campaign))["shared"], false);
+        ok(unfollow_template(&conn, KEDA, &campaign));
+        assert_eq!(refused(model_players(&conn, KEDA, &campaign)), Refusal::Forbidden);
+    }
+
+    #[test]
+    fn invitations_nominatives() {
+        let conn = db();
+        let campaign = id(&ok(create(&conn, KEDA, "Acte III", "", None, None)));
+        let sent = ok(invite_player(&conn, KEDA, &campaign, IESHA));
+        let code = sent["code"].as_str().unwrap().to_string();
+        assert_eq!(sent["account"], IESHA);
+        assert_eq!(ok(invite_player(&conn, KEDA, &campaign, IESHA))["code"], code.as_str());
+        assert_eq!(ok(detail(&conn, KEDA, &campaign))["invites"][0]["account"], IESHA);
+
+        let waiting = ok(super::invitations(&conn, IESHA).map(Ok));
+        assert_eq!(waiting["invitations"][0]["code"], code.as_str());
+        assert_eq!(waiting["invitations"][0]["campaign"]["name"], "Acte III");
+        assert_eq!(waiting["invitations"][0]["invitedBy"], KEDA);
+        assert_eq!(ok(super::invitations(&conn, VEEN).map(Ok))["invitations"], json!([]));
+
+        assert_eq!(refused(join(&conn, VEEN, &code)), Refusal::NotFound);
+        assert_eq!(refused(decline(&conn, VEEN, &code)), Refusal::NotFound);
+        assert_eq!(ok(join(&conn, IESHA, &code.to_lowercase()))["role"], "player");
+        assert_eq!(ok(super::invitations(&conn, IESHA).map(Ok))["invitations"], json!([]));
+        assert_eq!(
+            refused(invite_player(&conn, KEDA, &campaign, IESHA)),
+            Refusal::Conflict("already_member")
+        );
+        assert_eq!(refused(invite_player(&conn, IESHA, &campaign, VEEN)), Refusal::Forbidden);
+
+        let declined = ok(invite_player(&conn, KEDA, &campaign, VEEN));
+        ok(decline(&conn, VEEN, declined["code"].as_str().unwrap()));
+        assert_eq!(ok(super::invitations(&conn, VEEN).map(Ok))["invitations"], json!([]));
+        assert!(ok(detail(&conn, KEDA, &campaign))["invites"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        for n in 0..MAX_ACTIVE_INVITES {
+            ok(create_invite(&conn, KEDA, &campaign, Role::Player, 1, 24 + n as i64));
+        }
+        ok(invite_player(&conn, KEDA, &campaign, VEEN));
+        ok(archive(&conn, KEDA, &campaign));
+        assert_eq!(ok(super::invitations(&conn, VEEN).map(Ok))["invitations"], json!([]));
     }
 }
