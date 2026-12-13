@@ -129,9 +129,9 @@ async fn main() {
     let conn = rusqlite::Connection::open(&config.db_path)
         .expect("Impossible d'ouvrir la base SQLite");
     db::init_db(&conn).expect("Impossible d'initialiser le schéma SQLite");
-    accounts::init_schema(&conn).expect("Impossible d'initialiser le schéma des comptes");
-    campaigns::store::init_schema(&conn)
-        .expect("Impossible d'initialiser le schéma des campagnes");
+    accounts::init_schema(&conn)
+        .and_then(|()| campaigns::store::init_schema(&conn))
+        .expect("Impossible d'initialiser le schéma des comptes et des campagnes");
 
     std::fs::create_dir_all(&config.files_dir)
         .expect("Impossible de créer le répertoire des fichiers");
