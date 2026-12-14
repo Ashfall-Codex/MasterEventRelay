@@ -140,6 +140,9 @@ struct SheetBody {
     name: String,
     #[serde(default)]
     data: Value,
+    /// Fiche reprise du coffre, dont l'expérience suit.
+    #[serde(default, rename = "fromVault")]
+    from_vault: bool,
     #[serde(default)]
     version: i64,
 }
@@ -414,7 +417,10 @@ async fn create_sheet(
     Json(body): Json<SheetBody>,
 ) -> Reply {
     run(&state, &headers, move |conn, actor| {
-        ops::create_sheet(conn, actor, &id, &body.name, body.data)
+        match body.from_vault {
+            true => ops::import_sheet(conn, actor, &id, &body.name, body.data),
+            false => ops::create_sheet(conn, actor, &id, &body.name, body.data),
+        }
     })
     .await
 }

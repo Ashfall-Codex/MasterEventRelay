@@ -20,6 +20,8 @@ const MAX_REQUEST_KEY_LENGTH: usize = 64;
 const MAX_XP_DELTA: i64 = 100_000;
 const MAX_XP_TOTAL: i64 = 1_000_000;
 const XP_LOG_LIMIT: i64 = 200;
+const VAULT_XP_REASON: &str = "Reprise du coffre";
+const VAULT_XP_KEY: &str = "vault";
 const HOUR_MS: i64 = 3_600_000;
 
 #[derive(Debug, PartialEq)]
@@ -190,6 +192,7 @@ fn sheet_view(template: &Value, sheet: &store::Sheet, full: bool) -> Value {
         "name": sheet.name,
         "version": sheet.version,
         "xp": sheet.xp,
+        "pendingXp": sheet.pending_xp,
         "createdAt": sheet.created_at,
         "updatedAt": sheet.updated_at,
         "computed": flat.computed,
@@ -562,17 +565,45 @@ pub fn sheet(conn: &Connection, actor: &str, campaign_id: &str, sheet_id: &str) 
     )))
 }
 
-/// Une fiche neuve peut dépasser ses points : c'est le cas d'une fiche reprise du coffre,
-/// dont l'expérience reste à inscrire par un MJ. Le dépassement est signalé, pas refusé.
 pub fn create_sheet(
     conn: &Connection,
     actor: &str,
     campaign_id: &str,
     name: &str,
-    mut data: Value,
+    data: Value,
 ) -> Outcome<Value> {
-    check!(enter(conn, actor, campaign_id, Action::CreateSheet)?);
+    new_sheet(conn, actor, campaign_id, name, data, false)
+}
+
+/// Fiche reprise du coffre. Apportée par un MJ, son expérience est inscrite au registre ;
+/// celle d'un joueur, qu'il règle lui-même dans son coffre, est seulement gardée pour que le
+/// MJ la retrouve dans le registre et décide de l'inscrire.
+pub fn import_sheet(
+    conn: &Connection,
+    actor: &str,
+    campaign_id: &str,
+    name: &str,
+    data: Value,
+) -> Outcome<Value> {
+    new_sheet(conn, actor, campaign_id, name, data, true)
+}
+
+/// Une fiche neuve peut dépasser ses points : c'est le cas d'une fiche reprise du coffre dont
+/// l'expérience n'est pas encore inscrite. Le dépassement est signalé, pas refusé.
+fn new_sheet(
+    conn: &Connection,
+    actor: &str,
+    campaign_id: &str,
+    name: &str,
+    mut data: Value,
+    from_vault: bool,
+) -> Outcome<Value> {
+    let access = check!(enter(conn, actor, campaign_id, Action::CreateSheet)?);
     let name = check!(clean_name(name));
+    let vault_xp = match from_vault {
+        true => rules::sheet_xp(&parse(&access.campaign.ruleset), &data).min(MAX_XP_DELTA),
+        false => 0,
+    };
     let raw = check!(stored_sheet(&mut data, &name));
     require!(
         store::sheets(conn, campaign_id, Some(actor))?.len() < MAX_SHEETS_PER_MEMBER,
@@ -582,7 +613,14 @@ pub fn create_sheet(
         !name_taken(conn, campaign_id, actor, &name, "")?,
         Refusal::Conflict("name_already_used")
     );
-    let id = store::insert_sheet(conn, campaign_id, actor, &name, &raw)?;
+    let tx = conn.unchecked_transaction()?;
+    let id = store::insert_sheet(&tx, campaign_id, actor, &name, &raw, vault_xp)?;
+    if vault_xp > 0 && access.role.leads() {
+        if let Some(created) = store::sheet(&tx, campaign_id, &id)? {
+            store::add_xp(&tx, &created, vault_xp, VAULT_XP_REASON, actor, VAULT_XP_KEY)?;
+        }
+    }
+    tx.commit()?;
     sheet(conn, actor, campaign_id, &id)
 }
 
@@ -682,7 +720,7 @@ pub fn xp_log(conn: &Connection, actor: &str, campaign_id: &str, sheet_id: &str)
             })
         })
         .collect();
-    Ok(Ok(json!({ "xp": sheet.xp, "entries": entries })))
+    Ok(Ok(json!({ "xp": sheet.xp, "pendingXp": sheet.pending_xp, "entries": entries })))
 }
 
 pub struct Preview {
@@ -1266,6 +1304,48 @@ mod tests {
         assert_eq!(seen["computed"]["orphans"], json!(["s0000001"]));
         assert_eq!(seen["data"]["Ashfall"]["Skills"]["s0000001"], 2);
         assert_eq!(seen["version"], 1);
+    }
+
+    #[test]
+    fn reprise_du_coffre_et_experience() {
+        let conn = db();
+        let campaign = table(&conn);
+        let vault = |xp: i64, counter: &str, name: &str| {
+            let mut data = choices(3, 1);
+            data["Counters"] = json!([{ "Id": counter, "Name": name, "Value": xp, "Max": 120 }]);
+            data
+        };
+        let log = |actor, sheet_id: &str| ok(xp_log(&conn, actor, &campaign, sheet_id));
+
+        let import = |actor, name, data| id(&ok(import_sheet(&conn, actor, &campaign, name, data)));
+
+        let garde = import(ROGER, "Garde", vault(65, "k0000001", "Expérience"));
+        assert_eq!(log(ROGER, &garde)["xp"], 65);
+        assert_eq!(log(ROGER, &garde)["entries"][0]["reason"], VAULT_XP_REASON);
+        let seen = ok(sheet(&conn, ROGER, &campaign, &garde));
+        assert_eq!(seen["computed"]["rank"]["name"], "Novice");
+
+        let eloise = import(IESHA, "Éloïse", vault(30, "x0000009", "expérience"));
+        assert_eq!(log(ROGER, &eloise)["xp"], 0);
+        assert_eq!(log(ROGER, &eloise)["pendingXp"], 30);
+        assert_eq!(log(ROGER, &eloise)["entries"], json!([]));
+        assert_eq!(log(ROGER, &garde)["pendingXp"], 0);
+        let listed = ok(detail(&conn, ROGER, &campaign));
+        let pending = |name: &str| {
+            let sheets = listed["sheets"].as_array().unwrap();
+            sheets.iter().find(|s| s["name"] == name).unwrap()["pendingXp"].clone()
+        };
+        assert_eq!(pending("Éloïse"), 30);
+        assert_eq!(pending("Garde"), 0);
+        ok(grant_xp(&conn, ROGER, &campaign, &eloise, 25, "", "k1"));
+        assert_eq!(log(IESHA, &eloise)["pendingXp"], 0);
+
+        let ether = import(IESHA, "Autre", vault(50, "k0000001", "Éther"));
+        assert_eq!(log(IESHA, &ether)["pendingXp"], 0);
+        let data = vault(40, "k0000001", "Expérience");
+        let neuve = id(&ok(create_sheet(&conn, KEDA, &campaign, "PNJ", data)));
+        assert_eq!(log(KEDA, &neuve)["xp"], 0);
+        assert_eq!(log(KEDA, &neuve)["pendingXp"], 0);
     }
 
     #[test]

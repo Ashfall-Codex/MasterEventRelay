@@ -516,6 +516,32 @@ fn flat_counters(
     counters
 }
 
+/// Expérience portée par une fiche du coffre : le compteur que le modèle désigne, ou celui qui
+/// porte le même nom quand la fiche vient d'une autre copie du modèle. Un compteur d'un autre
+/// nom n'est jamais pris pour elle, même s'il a le même identifiant.
+pub fn sheet_xp(template: &Value, sheet: &Value) -> i64 {
+    let empty = Map::new();
+    let Some(id) = Rules::from_template(template).and_then(|r| r.xp_counter_id) else {
+        return 0;
+    };
+    let named = |row: &Map<String, Value>| text(row.get("Name")).trim().to_lowercase();
+    let name = identified(template.as_object().unwrap_or(&empty), "CounterDefinitions")
+        .find(|(def, _)| *def == id)
+        .map(|(_, def)| named(def))
+        .unwrap_or_default();
+    let counters: Vec<_> = identified(sheet.as_object().unwrap_or(&empty), "Counters").collect();
+    counters
+        .iter()
+        .find(|(c, row)| *c == id && [String::new(), name.clone()].contains(&named(row)))
+        .or_else(|| {
+            counters
+                .iter()
+                .find(|(_, row)| !name.is_empty() && named(row) == name)
+        })
+        .map(|(_, row)| int(row.get("Value")).max(0))
+        .unwrap_or(0)
+}
+
 pub fn flatten(template: &Value, sheet: &Value, xp: i64) -> Flattened {
     let empty = Map::new();
     let template_fields = template.as_object().unwrap_or(&empty);

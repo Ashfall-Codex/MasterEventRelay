@@ -57,7 +57,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS campaign (
         version      INTEGER NOT NULL DEFAULT 1,
         created_at   INTEGER NOT NULL,
         updated_at   INTEGER NOT NULL,
-        deleted_at   INTEGER
+        deleted_at   INTEGER,
+        vault_xp     INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_campaign_sheet_campaign
@@ -90,7 +91,8 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<
 }
 
 /// Colonnes venues après la création des tables : le compte Ashfall derrière un compte du
-/// plugin, le modèle du coffre que suit une campagne, le destinataire d'une invitation.
+/// plugin, le modèle du coffre que suit une campagne, le destinataire d'une invitation,
+/// l'expérience qu'indiquait une fiche reprise du coffre.
 fn add_columns(conn: &Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "me_account", "ashfall_account")? {
         conn.execute_batch(
@@ -110,6 +112,11 @@ fn add_columns(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
             "ALTER TABLE campaign_invite ADD COLUMN account TEXT;
              CREATE INDEX IF NOT EXISTS idx_campaign_invite_account ON campaign_invite(account);",
+        )?;
+    }
+    if !has_column(conn, "campaign_sheet", "vault_xp")? {
+        conn.execute_batch(
+            "ALTER TABLE campaign_sheet ADD COLUMN vault_xp INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     Ok(())
@@ -230,6 +237,9 @@ pub struct Sheet {
     pub version: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Expérience qu'indiquait la fiche reprise du coffre, tant que son registre est vide :
+    /// celle qu'un MJ n'a pas encore inscrite. 0 pour une fiche neuve.
+    pub pending_xp: i64,
 }
 
 fn sheet_row(row: &Row) -> rusqlite::Result<Sheet> {
@@ -242,6 +252,7 @@ fn sheet_row(row: &Row) -> rusqlite::Result<Sheet> {
         version: row.get(5)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        pending_xp: row.get(8)?,
     })
 }
 
@@ -545,7 +556,10 @@ pub fn sheets(
     account: Option<&str>,
 ) -> rusqlite::Result<Vec<Sheet>> {
     let mut stmt = conn.prepare(
-        "SELECT id, account, name, data, xp, version, created_at, updated_at FROM campaign_sheet
+        "SELECT id, account, name, data, xp, version, created_at, updated_at,
+            CASE WHEN EXISTS (SELECT 1 FROM campaign_xp x WHERE x.sheet_id = campaign_sheet.id)
+                THEN 0 ELSE vault_xp END
+         FROM campaign_sheet
          WHERE campaign_id = ?1 AND deleted_at IS NULL AND (?2 IS NULL OR account = ?2)
          ORDER BY name COLLATE NOCASE, id",
     )?;
@@ -555,7 +569,10 @@ pub fn sheets(
 
 pub fn sheet(conn: &Connection, campaign_id: &str, id: &str) -> rusqlite::Result<Option<Sheet>> {
     conn.query_row(
-        "SELECT id, account, name, data, xp, version, created_at, updated_at FROM campaign_sheet
+        "SELECT id, account, name, data, xp, version, created_at, updated_at,
+            CASE WHEN EXISTS (SELECT 1 FROM campaign_xp x WHERE x.sheet_id = campaign_sheet.id)
+                THEN 0 ELSE vault_xp END
+         FROM campaign_sheet
          WHERE campaign_id = ?1 AND id = ?2 AND deleted_at IS NULL",
         params![campaign_id, id],
         sheet_row,
@@ -569,12 +586,14 @@ pub fn insert_sheet(
     account: &str,
     name: &str,
     data: &str,
+    vault_xp: i64,
 ) -> rusqlite::Result<String> {
     let id = random(HEX_CHARS, ID_LENGTH);
     conn.execute(
-        "INSERT INTO campaign_sheet (id, campaign_id, account, name, data, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-        params![id, campaign_id, account, name, data, now_ms()],
+        "INSERT INTO campaign_sheet
+             (id, campaign_id, account, name, data, created_at, updated_at, vault_xp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+        params![id, campaign_id, account, name, data, now_ms(), vault_xp],
     )?;
     Ok(id)
 }
