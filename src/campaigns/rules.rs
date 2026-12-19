@@ -13,8 +13,9 @@ const MAX_ABILITIES: usize = 50;
 const ABILITY_FIELDS: [(&str, usize); 3] = [("Name", 64), ("Effect", 2000), ("Uses", 40)];
 const MAX_ORIGIN_LENGTH: usize = 64;
 
-// Pas encore d'inventaire : le bonus d'équipement vaut 0, le plafond est déjà appliqué.
-const EQUIPMENT_BONUS: i64 = 0;
+// Aucun objet ne porte sur une compétence : leur bonus d'équipement vaut 0, plafond appliqué.
+const SKILL_EQUIPMENT_BONUS: i64 = 0;
+const EQUIPMENT_KIND: &str = "equipment";
 
 const RULE_LISTS: [&str; 7] = [
     "Attributes",
@@ -116,6 +117,14 @@ pub struct Rank {
     pub abilities: i64,
 }
 
+/// Objet du catalogue (`Ashfall.Items` du modèle), réduit à ce qui compte pour les stats.
+struct Item {
+    id: String,
+    equipment: bool,
+    bonus_id: String,
+    bonus: i64,
+}
+
 struct Milestone {
     xp: i64,
     attribute_points: i64,
@@ -135,6 +144,7 @@ pub struct Rules {
     ranks: Vec<Rank>,
     milestones: Vec<Milestone>,
     xp_counter_id: Option<String>,
+    items: Vec<Item>,
 }
 
 impl Rules {
@@ -209,6 +219,22 @@ impl Rules {
                 .collect(),
             xp_counter_id: Some(text(block.get("XpCounterId")).to_string())
                 .filter(|id| !id.is_empty()),
+            items: rows(block, "Items")
+                .map(|i| Item {
+                    id: i
+                        .get("Id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    equipment: i.get("Kind").and_then(Value::as_str) == Some(EQUIPMENT_KIND),
+                    bonus_id: i
+                        .get("BonusId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    bonus: int(i.get("Bonus")).max(0),
+                })
+                .collect(),
         })
     }
 
@@ -228,6 +254,8 @@ struct Choices {
     attributes: HashMap<String, i64>,
     skills: HashMap<String, i64>,
     abilities: i64,
+    /// `ItemId` des entrées équipées de `Ashfall.Inventory.Items`, une par entrée.
+    equipped: Vec<String>,
 }
 
 impl Choices {
@@ -256,6 +284,17 @@ impl Choices {
             attributes: points("Attributes"),
             skills: points("Skills"),
             abilities: block.map(|b| rows(b, "Abilities").count()).unwrap_or(0) as i64,
+            equipped: block
+                .and_then(|b| b.get("Inventory"))
+                .and_then(Value::as_object)
+                .map(|inv| {
+                    rows(inv, "Items")
+                        .filter(|e| e.get("Equipped") == Some(&Value::Bool(true)))
+                        .filter_map(|e| e.get("ItemId").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -321,6 +360,19 @@ fn attribute_total(rules: &Rules, choices: &Choices, id: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// Somme des bonus des objets équipés qui portent sur cette valeur de combat, avant plafond.
+/// Même règle que `invBonus` dans le portail Ashfall Connect : une entrée dont l'objet a quitté
+/// le catalogue, ou n'est plus un équipement, ne compte pas.
+fn equipment_bonus(rules: &Rules, choices: &Choices, combat_id: &str) -> i64 {
+    choices
+        .equipped
+        .iter()
+        .filter_map(|item_id| rules.items.iter().find(|i| i.id == *item_id))
+        .filter(|i| i.equipment && i.bonus_id == combat_id)
+        .map(|i| i.bonus)
+        .sum()
+}
+
 fn computed_stats(rules: &Rules, choices: &Choices, class: Option<&Class>) -> Vec<ComputedStat> {
     let attribute = |id: &str| attribute_total(rules, choices, id);
     let combat = rules.combat.iter().map(|c| {
@@ -331,12 +383,13 @@ fn computed_stats(rules: &Rules, choices: &Choices, class: Option<&Class>) -> Ve
         } else {
             attribute(&c.base)
         };
-        (&c.id, &c.name, base + EQUIPMENT_BONUS.min(c.cap), "combat")
+        let bonus = equipment_bonus(rules, choices, &c.id).min(c.cap);
+        (&c.id, &c.name, base + bonus, "combat")
     });
     let skills = rules.skills.iter().map(|s| {
         let total = attribute(&s.attribute_id)
             + points_spent(&choices.skills, &s.id)
-            + EQUIPMENT_BONUS.min(rules.skill_cap);
+            + SKILL_EQUIPMENT_BONUS.min(rules.skill_cap);
         (&s.id, &s.name, total, "skill")
     });
     let attributes = rules
@@ -1296,5 +1349,88 @@ mod tests {
             assert_eq!(template["Ashfall"], entry["rules"]);
             assert_eq!(template["StatDefinitions"], entry["definitions"]);
         }
+    }
+
+    fn armurerie() -> Value {
+        let mut template = lys_dor();
+        template["Ashfall"]["Items"] = json!([
+            { "Id": "i0000001", "Name": "Bouclier", "Kind": "equipment", "Slot": "off", "BonusId": "c0000002", "Bonus": 1 },
+            { "Id": "i0000002", "Name": "Dague", "Kind": "equipment", "Slot": "main", "BonusId": "c0000001", "Bonus": 2 },
+            { "Id": "i0000003", "Name": "Anneau", "Kind": "equipment", "Slot": "ring", "BonusId": "c0000001", "Bonus": 1 },
+            { "Id": "i0000004", "Name": "Potion", "Kind": "combat", "BonusId": "c0000001", "Bonus": 2 },
+        ]);
+        template
+    }
+
+    fn equipe(entries: &[(&str, bool)]) -> Value {
+        let mut sheet = eloise();
+        let items: Vec<Value> = entries
+            .iter()
+            .enumerate()
+            .map(|(n, (item, on))| json!({ "Uid": format!("u{n}"), "ItemId": item, "Qty": 1, "Equipped": on }))
+            .collect();
+        sheet["Ashfall"]["Inventory"] = json!({ "Items": items, "Log": [] });
+        sheet
+    }
+
+    #[test]
+    fn bonus_d_equipement_sous_le_plafond() {
+        let flat = flatten(&armurerie(), &equipe(&[("i0000001", true)]), 0);
+        assert_eq!(stat(&flat, "Défense"), 2);
+        assert_eq!(stat(&flat, "Attaque"), 4);
+        assert_eq!(stat(&flat, "Discrétion"), 9);
+        assert_eq!(stat(&flat, "Vitalité"), 1);
+    }
+
+    #[test]
+    fn bonus_d_equipement_plafonne() {
+        let flat = flatten(
+            &armurerie(),
+            &equipe(&[("i0000002", true), ("i0000003", true)]),
+            0,
+        );
+        assert_eq!(stat(&flat, "Attaque"), 6);
+        assert_eq!(stat(&flat, "Défense"), 1);
+
+        let mut sans_plafond = armurerie();
+        sans_plafond["Ashfall"]["Combat"][0]["Cap"] = json!(5);
+        let flat = flatten(
+            &sans_plafond,
+            &equipe(&[("i0000002", true), ("i0000003", true)]),
+            0,
+        );
+        assert_eq!(stat(&flat, "Attaque"), 7);
+    }
+
+    #[test]
+    fn objet_non_equipe_sans_bonus() {
+        let mut sheet = equipe(&[("i0000001", false), ("i0000002", false)]);
+        sheet["Ashfall"]["Inventory"]["Items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "Uid": "u9", "ItemId": "i0000003", "Qty": 1 }));
+        let flat = flatten(&armurerie(), &sheet, 0);
+        assert_eq!(stat(&flat, "Attaque"), 4);
+        assert_eq!(stat(&flat, "Défense"), 1);
+    }
+
+    #[test]
+    fn objet_retire_du_catalogue_ou_hors_equipement_sans_bonus() {
+        let sheet = equipe(&[("i0000001", true), ("i0000002", true), ("i0000004", true)]);
+        let mut template = armurerie();
+        template["Ashfall"]["Items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|i| i["Id"] != "i0000001");
+        let flat = flatten(&template, &sheet, 0);
+        assert_eq!(stat(&flat, "Défense"), 1);
+        assert_eq!(stat(&flat, "Attaque"), 6);
+
+        let flat = flatten(&lys_dor(), &sheet, 0);
+        assert_eq!(stat(&flat, "Défense"), 1);
+        assert_eq!(stat(&flat, "Attaque"), 4);
+
+        let flat = flatten(&armurerie(), &equipe(&[("i0000004", true)]), 0);
+        assert_eq!(stat(&flat, "Attaque"), 4);
     }
 }
